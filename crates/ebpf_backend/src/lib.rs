@@ -94,6 +94,9 @@ pub struct EbpfBackend {
     netlog_ringbuf: Arc<Mutex<Option<RingBuf<aya::maps::MapData>>>>,
     /// DNS 审计 ringbuf（dns_agent.bpf.o 的 dns_events）
     dns_ringbuf: Arc<Mutex<Option<RingBuf<aya::maps::MapData>>>>,
+    /// DNS 审计是否生效（对应 syslog_dns_switch / defense_switch bit12）。
+    /// dns_agent 是否加载由 DNS_AGENT 决定，只有该开关为 true 时才采集上报。
+    dns_audit_switch: AtomicBool,
     /// 对内/对外通信开关位：bit0=对内(syslog_inner), bit1=对外(syslog_outer)
     netlog_switch: AtomicU32,
     /// 最近一次下发的业务端口表（避免重复刷新 BPF map）
@@ -402,6 +405,7 @@ impl EbpfBackend {
         extortion_protect: bool,
         net_enabled: bool,
         dns_switch: bool,
+        dns_audit_switch: bool,
         interface: &str,
         engine: &str,
         proc_rules_max_entries: u32,
@@ -516,6 +520,7 @@ impl EbpfBackend {
             net_ringbuf: Arc::new(Mutex::new(None)),
             netlog_ringbuf: Arc::new(Mutex::new(None)),
             dns_ringbuf: Arc::new(Mutex::new(None)),
+            dns_audit_switch: AtomicBool::new(dns_audit_switch),
             netlog_switch: AtomicU32::new(0),
             last_business_ports: Mutex::new(Vec::new()),
             server_ips: Mutex::new(Vec::new()),
@@ -696,6 +701,22 @@ impl EbpfBackend {
             }
         } else {
             warn!("[EbpfBackend] ⚠ net_agent 无 netlog_switch map，对内/对外开关无法生效");
+        }
+    }
+
+    /// 写 DNS 审计开关到 dns_agent（0=不采集，1=采集上报）
+    fn write_dns_switch_map(bpf: &mut aya::Bpf, on: bool) {
+        if let Some(map) = bpf.map_mut("dns_switch") {
+            match AyaArray::<_, u32>::try_from(map) {
+                Ok(mut arr) => {
+                    if let Err(e) = arr.set(0u32, &(on as u32), 0) {
+                        warn!("[EbpfBackend] dns_switch 写入失败: {}", e);
+                    }
+                }
+                Err(e) => warn!("[EbpfBackend] dns_switch 类型错误: {}", e),
+            }
+        } else {
+            warn!("[EbpfBackend] ⚠ dns_agent 无 dns_switch map，DNS 审计开关无法生效");
         }
     }
 
@@ -945,11 +966,8 @@ impl EbpfBackend {
                     } else {
                         warn!("[EbpfBackend] ⚠ dns_agent 无 dns_events map，DNS 审计不上报");
                     }
-                    if let Some(map) = bpf.map_mut("dns_switch") {
-                        if let Ok(mut arr) = AyaArray::<_, u32>::try_from(map) {
-                            let _ = arr.set(0u32, &1u32, 0);
-                        }
-                    }
+                    let on = self.dns_audit_switch.load(Ordering::SeqCst);
+                    Self::write_dns_switch_map(bpf, on);
                 }
             }
             info!(
@@ -1617,10 +1635,18 @@ impl EbpfBackend {
             return;
         }
         let rb = self.dns_ringbuf.clone();
+        let me = Arc::clone(self);
         std::thread::spawn(move || {
             info!("[EbpfBackend] DNS 审计 ringbuf reader 已启动");
             loop {
                 let items = Self::drain_ringbuf(&rb);
+                // syslog_dns_switch=0 时丢弃已排队事件，保证关闭后不再上报
+                if !me.dns_audit_switch.load(Ordering::SeqCst) {
+                    if items.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    continue;
+                }
                 // 每个 A 记录一条事件；同批次同域名合并成一条日志。
                 let mut aggregated: std::collections::HashMap<String, Vec<String>> =
                     std::collections::HashMap::new();
@@ -5411,15 +5437,22 @@ impl SecurityBackend for EbpfBackend {
         let outer = ((v >> 11) & 1) as u32;
         let bits = inner | (outer << 1);
         self.netlog_switch.store(bits, Ordering::SeqCst);
+        // bit12=DNS 审计(syslog_dns_switch)：dns_agent 加载由 DNS_AGENT 决定，
+        // 这里只控制采集是否真正生效。
+        let dns_on = ((v >> 12) & 1) != 0;
+        self.dns_audit_switch.store(dns_on, Ordering::SeqCst);
         {
             let mut loader = self.loader.lock().unwrap();
             if let Some(bpf) = loader.net_bpf_mut() {
                 Self::write_netlog_switch_map(bpf, bits);
             }
+            if let Some(bpf) = loader.dns_bpf_mut() {
+                Self::write_dns_switch_map(bpf, dns_on);
+            }
         }
         info!(
-            "[EbpfBackend] write_defense_switch: inner={} outer={} (bits={})",
-            inner, outer, bits
+            "[EbpfBackend] write_defense_switch: inner={} outer={} dns={} (bits={})",
+            inner, outer, dns_on as u8, bits
         );
         Ok(())
     }
