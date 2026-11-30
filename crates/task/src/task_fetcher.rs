@@ -177,9 +177,11 @@ pub fn apply_config_diff(old: &NetInfoConfig, new: &NetInfoConfig) -> Result<(),
 
     // ── 自保护开关 ──
     if new.self_protect_switch != old.self_protect_switch {
+        // 固定自保规则只安装一次（已安装则直接返回），开关变化只切内核开关，
+        // 不再触发 DPI 全表重建，避免误清服务器下发的目录策略。
         if let Some(mgr) = GLOBAL_PATTERN_MGR.get() {
             let mut pattern_mgr = mgr.lock().map_err(|e| e.to_string())?;
-            pattern_mgr.add_file_pattern(new.self_protect_switch);
+            pattern_mgr.ensure_self_file_rules();
         }
         // eBPF 模式：防 kill（protected_pids）；driver 模式走 netlink 0x103
         apply_self_protect_antikill(new.self_protect_switch)?;
@@ -890,7 +892,7 @@ fn apply_config_diff(&mut self, _old: &NetInfoConfig, new: &NetInfoConfig) -> Re
             self.prev_self_protect_switch, new.self_protect_switch);
         self.prev_self_protect_switch = new.self_protect_switch;
         let mut pattern_mgr = self.pattern_mgr.lock().map_err(|e| e.to_string())?;
-        pattern_mgr.add_file_pattern(new.self_protect_switch);
+        pattern_mgr.ensure_self_file_rules();
         drop(pattern_mgr);
         apply_self_protect_antikill(new.self_protect_switch)?;
         if is_driver {
