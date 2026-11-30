@@ -843,10 +843,20 @@ async fn main() -> std::io::Result<()> {
     shutdown_signal().await;
     log_info!("程序退出，执行清理...");
 
+    // 前台 Ctrl+C 必须一定能退出：清理里任何一步（loader 锁、XDP/TC detach、
+    // rmmod）卡住都不该让进程赖着不走。3 秒兜底强制退出。
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        logging::log_error!("[shutdown] 清理超时 3s，强制退出");
+        unsafe { libc::_exit(0) };
+    });
+
     // 后端清理：eBPF 模式还原 NET_AGENT 设置的 sysctl（accept_local / ip_forward）
+    logging::log_info!("[shutdown] 卸载 eBPF/XDP/TC ...");
     if let Some(b) = common::backend::get_backend() {
         b.shutdown();
     }
+    logging::log_info!("[shutdown] eBPF 清理完成");
 
     // 停止 VPN
     vpn::stop();
