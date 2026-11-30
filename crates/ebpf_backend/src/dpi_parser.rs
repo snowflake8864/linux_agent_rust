@@ -210,7 +210,10 @@ pub fn match_patterns_to_rules(
         // 全局信任目录（type=0，TDir_rule）表示信任/放通，也不应变成防篡改目录策略，
         // 否则像内置默认信任目录 /opt/osec/log 会被当成普通 dir_policy，
         // 读取其中的日志反而触发监控告警（n_type=3004）。
-        if rule.rule_type == 1 || rule.rule_type == 0 {
+        // 自保规则（type=3）由 self_protect_dirs + protected_pids 独立承载，
+        // 同样不能落到 dir_policies：否则自保关闭后 /opt/osec 仍被 file_switch
+        // 管控，且自保开关无法真正关掉它。
+        if rule.rule_type == 0 || rule.rule_type == 1 || rule.rule_type == 3 {
             continue;
         }
 
@@ -731,6 +734,15 @@ mod tests {
         // 用 /tmp 保证目录一定存在，避免 resolve_dir_to_key 失败导致假通过。
         let pats = parse_patterns("name=trueDir_0,key=/tmp,isnot_extend=1,pkt_len=-1,case_offset=1\n");
         let rules = parse_rules("target=TDir_rule,type=0,pattern=trueDir_0\n");
+        assert!(match_patterns_to_rules(&pats, &rules).is_empty());
+    }
+
+    #[test]
+    fn test_self_protection_rule_not_written_as_dir_policy() {
+        // 自保(type=3)由 self_protect_dirs + protected_pids 独立承载，
+        // 不能落到 dir_policies，否则自保关闭后 /opt/osec 仍被 file_switch 管控。
+        let pats = parse_patterns("name=self_2,key=/tmp,pkt_len=-1,case_offset=1\n");
+        let rules = parse_rules("target=self,pattern=self_2,type=3\n");
         assert!(match_patterns_to_rules(&pats, &rules).is_empty());
     }
 
