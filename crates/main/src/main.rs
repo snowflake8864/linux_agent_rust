@@ -304,6 +304,7 @@ async fn main() -> std::io::Result<()> {
                     extortion_switch, extortion_protect,
                     net_enabled,
                     cfg.ebpf_dns_agent,
+                    cfg.syslog_dns_switch,
                     &cfg.ifcfg, "xdp",
                     cfg.ebpf_proc_rules_max_entries,
                 ).unwrap_or_else(|e| {
@@ -427,6 +428,7 @@ async fn main() -> std::io::Result<()> {
                                 extortion_switch, extortion_protect,
                                 net_enabled,
                                 cfg.ebpf_dns_agent,
+                                cfg.syslog_dns_switch,
                                 &cfg.ifcfg, "xdp",
                                 cfg.ebpf_proc_rules_max_entries,
                             ) {
