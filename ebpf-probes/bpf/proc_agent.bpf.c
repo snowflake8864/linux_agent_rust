@@ -281,14 +281,26 @@ static __always_inline int is_protected_pid(__u32 tgid) {
 // 只拦 9/15/19 是可绕过的：kill -HUP(1)/-INT(2)/-QUIT(3)/-ABRT(6)/-SEGV(11)/
 // -USR1(10)/-USR2(12)/-ALRM(14) 以及实时信号(34~64) 的默认动作都是终止进程，
 // -TSTP(20)/-TTIN(21)/-TTOU(22) 则会把进程停住，效果同样等于自保失效。
-// 注意：终端里 Ctrl+C 不受影响。tty 驱动投递的 SIGINT 是 SI_KERNEL 信号，
-// 内核 check_kill_permission() 对 !si_fromuser() 直接放行、根本不会调用
-// security_task_kill；只有用户态进程 kill(2)/tgkill(2)/pidfd_send_signal()
-// 发的 SI_USER/SI_TKILL 信号才会走到这里。前台运行时 Ctrl+C 仍按原路径退出。
+// 终端 Ctrl+C 必须始终能退出，所以先按"信号来源"过滤：
+// tty 驱动投递的 SIGINT 带 SI_KERNEL(128)，si_code > 0 即内核产生；
+// 用户态 kill(2)/tgkill(2)/pidfd_send_signal 产生的 si_code <= 0。
+// 主流内核（4.19+）在 check_kill_permission() 里对 !si_fromuser(info) 直接
+// return 0，内核信号根本不会调用 security_task_kill —— 但部分发行版/老内核
+// 仍会调用，这里显式放行，避免把 Ctrl+C 一起拦掉。
 //
 // 白名单只留"任何情况下都不可能让进程终止或停止"的信号：
 // 不依赖用户态的 signal disposition（例如 SIGPIPE 虽然被 SIG_IGN，也照样拦），
 // 这样即使以后有人改了 handler 配置，自保也不会被意外打穿。
+// 内核产生的信号：si_code > 0（SI_KERNEL/SI_TIMER/各种 fault code）。
+// 用户态用 rt_sigqueueinfo 伪造 si_code >= 0 会被内核直接 -EPERM，无法冒用。
+// info == NULL 是 SEND_SIG_NOINFO（kill 系统调用路径），按用户信号处理。
+static __always_inline int siginfo_from_kernel(struct kernel_siginfo *info) {
+    if (!info) return 0;
+    int si_code = 0;
+    BPF_CORE_READ_INTO(&si_code, info, si_code);
+    return si_code > 0;
+}
+
 static __always_inline int signal_allowed(int sig) {
     switch (sig) {
         case 0:  return 1;  // kill -0：只做存在性/权限检查，不投递
@@ -304,7 +316,11 @@ static __always_inline int signal_allowed(int sig) {
 // Protect agent and designated processes from being killed by external processes.
 SEC("lsm/task_kill")
 int BPF_PROG(enforce_task_kill, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred) {
-    // 无害信号直接放行（含 kill -0 探测）
+    // 内核产生的信号放行：Ctrl+C（SI_KERNEL）、SIGCHLD、OOM 强制信号等
+    if (siginfo_from_kernel(info)) {
+        return 0;
+    }
+    // 无害的用户信号放行（含 kill -0 探测）
     if (signal_allowed(sig)) {
         return 0;
     }
