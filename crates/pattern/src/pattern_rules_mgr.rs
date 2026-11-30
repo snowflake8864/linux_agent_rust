@@ -82,6 +82,8 @@ pub struct PatternRulesMgr {
     default_global_trust_dirs: Vec<GlobalTrustDir>,
     load_pattern_rules_flag: bool,
     inited: bool,
+    /// 内置自保文件规则是否已下发（固定规则，每次后端加载只装一次）
+    self_rules_installed: bool,
 }
 
 impl PatternRulesMgr {
@@ -122,6 +124,7 @@ impl PatternRulesMgr {
 
             load_pattern_rules_flag: false,
             inited: false,
+            self_rules_installed: false,
         }
     }
     pub fn parse_exipor_policy_from_json(data: &Value) -> Result<Vec<POLICY_EXIPOR_PROTECT>, String> {
@@ -333,26 +336,34 @@ impl PatternRulesMgr {
         let _ = Self::write_to_proc_file("/proc/osec/dpi/true_process_rt", data);
     }
 
-    pub fn add_file_pattern(&mut self, enable: bool) {
+    /// 安装内置自保文件规则（固定 5 条，内容与自保开关无关）。
+    ///
+    /// 每次后端加载只下发一次；之后自保开/关只切内核开关（driver 走 netlink
+    /// 0x103，eBPF 走 self_protect_dirs + protected_pids），不再触发 DPI 全表
+    /// clear+rebuild，避免把服务器下发的目录/勒索/信任目录策略一起清掉。
+    pub fn ensure_self_file_rules(&mut self) {
+        if self.self_rules_installed {
+            return;
+        }
+
         self.const_file_patterns.clear();
         self.const_file_rules.clear();
 
-        if enable {
-            self.const_file_patterns.push_str("name=self_1,key=/var/lib/dpkg/info/osec.\n");
-            self.const_file_rules.push_str("target=self,pattern=self_1,type=3\n");
+        self.const_file_patterns.push_str("name=self_1,key=/var/lib/dpkg/info/osec.\n");
+        self.const_file_rules.push_str("target=self,pattern=self_1,type=3\n");
 
-            self.const_file_patterns.push_str("name=self_2,key=/opt/osec,pkt_len=-1,case_offset=1\n");
-            self.const_file_rules.push_str("target=self,pattern=self_2,type=3\n");
+        self.const_file_patterns.push_str("name=self_2,key=/opt/osec,pkt_len=-1,case_offset=1\n");
+        self.const_file_rules.push_str("target=self,pattern=self_2,type=3\n");
 
-            self.const_file_patterns.push_str("name=self_3,key=/opt/osec/,case_offset=1\n");
-            self.const_file_rules.push_str("target=self,pattern=self_3,type=3\n");
-            self.const_file_patterns.push_str("name=self_4,key=/etc/systemd/system/multi-user.target.wants/osec.\n");
-            self.const_file_rules.push_str("target=self,pattern=self_4,type=3\n");
-            self.const_file_patterns.push_str("name=self_5,key=/etc/systemd/system/multi-user.target.wants/agent_manager.\n");
-            self.const_file_rules.push_str("target=self,pattern=self_5,type=3\n");
-        }
-        // enable 时写入自保目录保护规则；disable 时清空 const 规则并重建，
-        // 让 eBPF dir_policies / driver /proc/osec/dpi 中的自保目录保护被移除。
+        self.const_file_patterns.push_str("name=self_3,key=/opt/osec/,case_offset=1\n");
+        self.const_file_rules.push_str("target=self,pattern=self_3,type=3\n");
+        self.const_file_patterns.push_str("name=self_4,key=/etc/systemd/system/multi-user.target.wants/osec.\n");
+        self.const_file_rules.push_str("target=self,pattern=self_4,type=3\n");
+        self.const_file_patterns.push_str("name=self_5,key=/etc/systemd/system/multi-user.target.wants/agent_manager.\n");
+        self.const_file_rules.push_str("target=self,pattern=self_5,type=3\n");
+
+        self.self_rules_installed = true;
+        log_info!("[pattern] 安装内置自保文件规则（self_1~self_5，仅下发一次）");
         self.set_pattern_rules();
     }
 

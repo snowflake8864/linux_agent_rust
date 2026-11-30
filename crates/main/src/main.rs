@@ -526,16 +526,14 @@ async fn main() -> std::io::Result<()> {
     task::task_fetcher::GLOBAL_PATTERN_MGR.set(init.pattern_mgr()).ok();
     task::policy_store::mark_backend_ready();
 
-    // 自保目录文件规则由配置开关驱动（非服务器策略），在 DB 策略加载后叠加。
+    // 自保固定文件规则（非服务器策略）在 DB 策略加载后安装一次；之后开关变化
+    // 只切内核开关，不再重建 DPI 表。
     {
-        let (mod_ver, self_protect_switch) = {
-            let cfg = NETINFO_CONFIG.lock().unwrap();
-            (cfg.mod_ver.clone(), cfg.self_protect_switch)
-        };
+        let mod_ver = NETINFO_CONFIG.lock().unwrap().mod_ver.clone();
         if !mod_ver.is_empty() {
             let mgr = init.pattern_mgr();
             let mut pm = mgr.lock().unwrap();
-            pm.add_file_pattern(self_protect_switch);
+            pm.ensure_self_file_rules();
         }
     }
 
