@@ -754,6 +754,10 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         if ((mode & S_IFMT) != S_IFDIR) {
             matched = extort_suffix_match(filename, &idx);
         }
+    } else if (op_type == OP_CREATE) {
+        // inode_create 阶段 dentry 还是 negative（尚无 inode），
+        // 按待创建文件名做后缀匹配，才能在真正落盘前拦截。
+        matched = extort_suffix_match(filename, &idx);
     }
 
     if (!matched && parent_ino != 0) {
@@ -956,6 +960,14 @@ int BPF_PROG(enforce_inode_create, struct inode *dir, struct dentry *dentry, umo
         // bpf_printk("inode_create: SELF_PROTECT BLOCK filename=%s", filename);
         send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_CREATE, 0, 0);
         return -EPERM;
+    }
+
+    // 勒索防护：在 inode 真正创建前按文件名后缀拦截，避免只在 file_open
+    // 阶段返回 -EPERM 而留下 0 字节空文件。monitor 模式仍由 file_open 上报，
+    // 这里只在 protect 模式提前拦截，避免 CREATE 事件重复。
+    if (extort_enabled() && extort_protect_mode()) {
+        int er = extort_check(scratch, dentry, 0, OP_CREATE, parent_dev, parent_ino);
+        if (er) return er;
     }
 
     if (!feature_enabled(FEATURE_FILE)) {
@@ -1264,36 +1276,8 @@ int BPF_PROG(enforce_inode_mkdir, struct inode *dir, struct dentry *dentry, umod
         }
     }
 
-    if (!feature_enabled(FEATURE_FILE)) {
-        return 0;
-    }
-
-    struct dir_key parent_key;
-    dev_t kdev = BPF_CORE_READ(dir, i_sb, s_dev);
-    parent_key.dev = kernel_dev_to_user(kdev);
-    parent_key.inode = BPF_CORE_READ(dir, i_ino);
-
-    struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &parent_key);
-    if (!policy) {
-        return 0;
-    }
-    
-    if (!(policy->ops_mask & OP_CREATE)) {
-        // bpf_printk("inode_mkdir: OP_CREATE not in ops_mask");
-        return 0;
-    }
-    if (is_tamper_trusted(policy)) return 0;
-    
-    __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
-    // bpf_printk("inode_mkdir: effective_mode=%u action=%u", effective_mode, policy->action);
-    
-    if (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY) {
-        // bpf_printk("inode_mkdir: BLOCKING");
-        send_monitor_event_nocwd(scratch, EVENT_FILE, filename, 1, OP_CREATE, parent_dev, parent_ino);
-        return -EPERM;
-    }
-
-    send_monitor_event_nocwd(scratch, EVENT_FILE, filename, 0, OP_CREATE, parent_dev, parent_ino);
+    // 防篡改不管理目录：空目录创建只保留自保与勒索检查。
+    // 目录名不参与 include_file 后缀过滤，避免建/删目录行为不一致。
     return 0;
 }
 
@@ -1327,7 +1311,7 @@ int BPF_PROG(enforce_extort_inode_rename, struct inode *old_dir, struct dentry *
     return 0;
 }
 
-// rmdir：目录型勒索 + 防篡改目录策略（目录删除以前没有 inode_rmdir 钩子）。
+// rmdir：目录型勒索 + 自保；防篡改不管理目录的创建/删除。
 SEC("lsm.s/inode_rmdir")
 int BPF_PROG(enforce_inode_rmdir, struct inode *dir, struct dentry *dentry) {
     if (is_agent_process()) return 0;
@@ -1352,25 +1336,6 @@ int BPF_PROG(enforce_inode_rmdir, struct inode *dir, struct dentry *dentry) {
     int er = extort_check(scratch, dentry, 0, OP_DELETE, parent_dev, parent_ino);
     if (er) return er;
 
-    if (!feature_enabled(FEATURE_FILE)) return 0;
-
-    struct dir_key key;
-    dev_t kdev = BPF_CORE_READ(dir, i_sb, s_dev);
-    key.dev = kernel_dev_to_user(kdev);
-    key.inode = BPF_CORE_READ(dir, i_ino);
-
-    struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
-    if (!policy) return 0;
-    if (!(policy->ops_mask & OP_DELETE)) return 0;
-    if (is_tamper_trusted(policy)) return 0;
-    if (!check_exact_match(filename, policy)) return 0;
-    if (!check_suffix(filename, policy)) return 0;
-
-    __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
-    if (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY) {
-        send_monitor_event(scratch, EVENT_FILE, filename, 1, OP_DELETE, parent_dev, parent_ino);
-        return -EPERM;
-    }
-    send_monitor_event(scratch, EVENT_FILE, filename, 0, OP_DELETE, parent_dev, parent_ino);
+    // 防篡改不管理目录：空目录删除只保留自保与勒索检查。
     return 0;
 }
