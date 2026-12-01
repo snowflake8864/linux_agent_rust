@@ -1,13 +1,21 @@
 use aya::maps::Array as AyaArray;
 use aya::maps::HashMap as AyaHashMap;
 use aya::maps::RingBuf;
+use futures_util::TryStreamExt;
 use log::{info, warn};
 use logging::log_info;
-use std::net::Ipv4Addr;
+use rtnetlink::packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
+};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
+use rtnetlink::packet_route::AddressFamily;
+use rtnetlink::RouteMessageBuilder;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 pub mod backdoor;
 pub mod capability;
@@ -150,6 +158,8 @@ pub struct EbpfBackend {
     netblock_enabled: AtomicBool,
     /// 虚开端口邻居维护线程是否已启动（防止重复启动）
     neigh_resolver_started: AtomicBool,
+    /// 规则下发触发邻居巡检的通道（bool = 是否强制刷新）
+    neigh_trigger_tx: Mutex<Option<mpsc::Sender<bool>>>,
     /// 上次容器 overlay 补扫时间戳（秒），节流用：300 秒内不重复扫描
     last_overlay_rescan: std::sync::atomic::AtomicU64,
     /// 动态容器 cgroup 收集器：cgid -> 容器（仅 eBPF 模式存在）
@@ -394,6 +404,177 @@ fn stat_path_to_proc_key(path: &str) -> Option<ProcKey> {
     })
 }
 
+/// 纯 Rust 邻居维护器：标准 NETLINK_ROUTE 查询路由/邻居，并固化永久邻居项。
+/// 不依赖外部 `ip` / `ping` 命令；仅在 eBPF 模式的专用线程内创建和使用。
+struct NeighManager {
+    rt: tokio::runtime::Runtime,
+    handle: rtnetlink::Handle,
+    fallback_ifindex: u32,
+}
+
+impl NeighManager {
+    fn new(interface: &str) -> anyhow::Result<Self> {
+        let cname = std::ffi::CString::new(interface)?;
+        let fallback_ifindex = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let handle = rt.block_on(async {
+            let (conn, handle, _events) = rtnetlink::new_connection()?;
+            tokio::spawn(conn);
+            Ok::<_, std::io::Error>(handle)
+        })?;
+        Ok(Self {
+            rt,
+            handle,
+            fallback_ifindex,
+        })
+    }
+
+    fn fmt_mac(mac: &[u8]) -> String {
+        mac.iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    /// 等价于 `ip route get <dst>`：返回 (网关, 出接口 ifindex)。
+    /// 直连目标没有网关，网关位置返回 None，用目标 IP 本身作为邻居对象。
+    fn resolve_next_hop(&self, dst: Ipv4Addr) -> Result<(Option<Ipv4Addr>, u32), String> {
+        self.rt.block_on(async {
+            let msg = RouteMessageBuilder::<Ipv4Addr>::new()
+                .destination_prefix(dst, 32)
+                .build();
+            let mut routes = self
+                .handle
+                .route()
+                .get(msg)
+                .execute();
+            while let Some(route) = routes
+                .try_next()
+                .await
+                .map_err(|e| format!("路由查询失败: {}", e))?
+            {
+                let mut gw = None;
+                let mut oif = None;
+                for attr in &route.attributes {
+                    match attr {
+                        RouteAttribute::Gateway(RouteAddress::Inet(ip)) => gw = Some(*ip),
+                        RouteAttribute::Oif(i) => oif = Some(*i),
+                        _ => {}
+                    }
+                }
+                if let Some(i) = oif {
+                    return Ok((gw, i));
+                }
+            }
+            Ok((None, self.fallback_ifindex))
+        })
+    }
+
+    /// 等价于 `ip neigh show <ip>`，返回 (MAC, 状态)。
+    fn get_neighbor(
+        &self,
+        ip: Ipv4Addr,
+        ifindex: u32,
+    ) -> Result<Option<(Vec<u8>, NeighbourState)>, String> {
+        self.rt.block_on(async {
+            let mut stream = self
+                .handle
+                .neighbours()
+                .get()
+                .set_address_family(AddressFamily::Inet)
+                .execute();
+            while let Some(n) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("邻居查询失败: {}", e))?
+            {
+                if n.header.ifindex != ifindex {
+                    continue;
+                }
+                let mut matched = false;
+                let mut mac = Vec::new();
+                for attr in &n.attributes {
+                    match attr {
+                        NeighbourAttribute::Destination(NeighbourAddress::Inet(a)) if *a == ip => {
+                            matched = true
+                        }
+                        NeighbourAttribute::LinkLayerAddress(v) => mac = v.clone(),
+                        _ => {}
+                    }
+                }
+                if matched {
+                    return Ok(Some((mac, n.header.state)));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// 用一次 UDP 发送触发内核 ARP（无需 CAP_NET_RAW，等价于 ping 触发解析的效果）。
+    fn probe(&self, ip: Ipv4Addr) -> Result<(), String> {
+        let sock = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| format!("UDP 探测 socket 失败: {}", e))?;
+        sock.send_to(&[0u8; 1], (ip, 9))
+            .map_err(|e| format!("UDP 探测发送失败: {}", e))?;
+        Ok(())
+    }
+
+    fn wait_for_mac(
+        &self,
+        ip: Ipv4Addr,
+        ifindex: u32,
+        tries: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.probe(ip)?;
+        for _ in 0..tries {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some((mac, state)) = self.get_neighbor(ip, ifindex)? {
+                if !mac.is_empty()
+                    && !matches!(state, NeighbourState::Incomplete | NeighbourState::Failed)
+                {
+                    return Ok(Some(mac));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 强制刷新时先删除 PERMANENT 项，否则旧 MAC 会抑制 ARP，检测不到 MAC 变化。
+    fn delete(&self, ip: Ipv4Addr, ifindex: u32) -> Result<(), String> {
+        self.rt.block_on(async {
+            let mut msg = NeighbourMessage::default();
+            msg.header.family = AddressFamily::Inet;
+            msg.header.ifindex = ifindex;
+            msg.attributes.push(NeighbourAttribute::Destination(
+                NeighbourAddress::Inet(ip),
+            ));
+            self.handle
+                .neighbours()
+                .del(msg)
+                .execute()
+                .await
+                .map_err(|e| format!("删除邻居失败: {}", e))
+        })
+    }
+
+    /// `ip neigh replace ... nud permanent` 的纯 Rust 等价实现。
+    fn replace_permanent(&self, ip: Ipv4Addr, ifindex: u32, mac: &[u8]) -> Result<(), String> {
+        self.rt.block_on(async {
+            self.handle
+                .neighbours()
+                .add(ifindex, IpAddr::V4(ip))
+                .link_layer_address(mac)
+                .state(NeighbourState::Permanent)
+                .replace()
+                .execute()
+                .await
+                .map_err(|e| format!("固化邻居失败: {}", e))
+        })
+    }
+}
+
 impl EbpfBackend {
     pub fn new(
         bpf_dir: &str,
@@ -549,6 +730,7 @@ impl EbpfBackend {
             saddr_latest: Mutex::new(Vec::new()),
             netblock_enabled: AtomicBool::new(false),
             neigh_resolver_started: AtomicBool::new(false),
+            neigh_trigger_tx: Mutex::new(None),
             last_overlay_rescan: std::sync::atomic::AtomicU64::new(0),
             container_watcher,
         };
@@ -642,10 +824,20 @@ impl EbpfBackend {
         Ok(())
     }
 
-    /// 确保虚开端口重定向目标的邻居表项存在。
+    /// 规则下发触发入口：只通知专用维护线程，不在 tokio async 上下文里 block_on。
     /// XDP 的 bpf_fib_lookup 不会触发 ARP；邻居缺失时 xdp_fib_tx 退回 XDP_PASS，
     /// 改写后源 IP 为本机的包会被 rp_filter 丢弃，表现为连接超时。
     fn ensure_vir_port_neighbors(&self, force_refresh: bool) {
+        let tx = self.neigh_trigger_tx.lock().unwrap();
+        if let Some(tx) = tx.as_ref() {
+            if tx.send(force_refresh).is_err() {
+                warn!("[EbpfBackend] 邻居维护通道已关闭");
+            }
+        }
+    }
+
+    /// 专用维护线程内的实际巡检入口。
+    fn ensure_vir_port_neighbors_with(&self, mgr: &NeighManager, force_refresh: bool) {
         let ips: Vec<Ipv4Addr> = {
             let st = self.vir_port_state.lock().unwrap();
             st.latest
@@ -655,12 +847,79 @@ impl EbpfBackend {
                 .collect()
         };
         for ip in ips {
-            self.ensure_one_neighbor(ip, force_refresh);
+            self.ensure_one_neighbor(mgr, ip, force_refresh);
         }
     }
 
-    /// 为单个重定向目标（或其跨网段网关）解析并固化邻居项。
-    fn ensure_one_neighbor(&self, ip: Ipv4Addr, force_refresh: bool) {
+    /// 优先走纯 Rust netlink；任一步失败则回退到 ip/ping 外壳命令。
+    fn ensure_one_neighbor(&self, mgr: &NeighManager, ip: Ipv4Addr, force_refresh: bool) {
+        match self.ensure_one_neighbor_netlink(mgr, ip, force_refresh) {
+            Ok(()) => {}
+            Err(e) => {
+                warn!(
+                    "[EbpfBackend] netlink 邻居维护失败，回退 ip/ping: {}",
+                    e
+                );
+                self.ensure_one_neighbor_legacy(ip, force_refresh);
+            }
+        }
+    }
+
+    /// 纯 Rust 实现：NETLINK_ROUTE 查路由/邻居，UDP 探测触发 ARP，固化永久邻居。
+    fn ensure_one_neighbor_netlink(
+        &self,
+        mgr: &NeighManager,
+        ip: Ipv4Addr,
+        force_refresh: bool,
+    ) -> Result<(), String> {
+        let ip_s = ip.to_string();
+        let (gw, oif) = mgr.resolve_next_hop(ip)?;
+        let neigh_ip = gw.unwrap_or(ip);
+        let mut cur = mgr.get_neighbor(neigh_ip, oif)?;
+
+        // PERMANENT 条目不会老化且会抑制 ARP；强制刷新必须先删除再重新探测。
+        if force_refresh && matches!(cur.as_ref().map(|x| x.1), Some(NeighbourState::Permanent)) {
+            mgr.delete(neigh_ip, oif)?;
+            cur = mgr.get_neighbor(neigh_ip, oif)?;
+        }
+
+        let mac = match cur {
+            Some((mac, state))
+                if !mac.is_empty()
+                    && !matches!(state, NeighbourState::Incomplete | NeighbourState::Failed) =>
+            {
+                mac
+            }
+            _ => match mgr.wait_for_mac(neigh_ip, oif, 10)? {
+                Some(mac) => mac,
+                None => {
+                    warn!(
+                        "[EbpfBackend] 虚开端口重定向目标无法解析邻居: {} (下一跳 {})",
+                        ip_s, neigh_ip
+                    );
+                    return Ok(());
+                }
+            },
+        };
+
+        let already_permanent = matches!(
+            mgr.get_neighbor(neigh_ip, oif)?.map(|x| x.1),
+            Some(NeighbourState::Permanent)
+        );
+        if !already_permanent {
+            mgr.replace_permanent(neigh_ip, oif, &mac)?;
+            info!(
+                "[EbpfBackend] 虚开端口邻居已固化: {} -> {} dev {}",
+                ip_s,
+                NeighManager::fmt_mac(&mac),
+                self.interface
+            );
+        }
+        Ok(())
+    }
+
+    /// netlink 不可用时的可选兜底：保留原有 ip/ping 外壳命令实现。
+    fn ensure_one_neighbor_legacy(&self, ip: Ipv4Addr, force_refresh: bool) {
         let ip_s = ip.to_string();
         // 跨网段时 FIB 查的是网关 MAC，先解析下一跳
         let mut neigh_ip_s = ip_s.clone();
@@ -754,17 +1013,59 @@ impl EbpfBackend {
         {
             return;
         }
+        let (tx, rx) = mpsc::channel::<bool>();
+        *self.neigh_trigger_tx.lock().unwrap() = Some(tx);
         let backend = self.clone();
+        let interface = self.interface.clone();
         std::thread::spawn(move || {
             info!("[EbpfBackend] 虚开端口邻居维护线程已启动");
-            let mut last_force = std::time::Instant::now();
+            let mut mgr: Option<NeighManager> = None;
+            let mut last_force = Instant::now();
             loop {
-                let force = last_force.elapsed() >= std::time::Duration::from_secs(300);
-                if force {
-                    last_force = std::time::Instant::now();
+                if mgr.is_none() {
+                    match NeighManager::new(&interface) {
+                        Ok(m) => {
+                            info!("[EbpfBackend] 邻居维护 netlink 通道已建立 (NETLINK_ROUTE)");
+                            mgr = Some(m);
+                        }
+                        Err(e) => warn!(
+                            "[EbpfBackend] 邻居维护 netlink 通道初始化失败: {}，使用 ip/ping 兜底",
+                            e
+                        ),
+                    }
                 }
-                backend.ensure_vir_port_neighbors(force);
-                std::thread::sleep(std::time::Duration::from_secs(15));
+
+                let mut force = last_force.elapsed() >= Duration::from_secs(300);
+                if force {
+                    last_force = Instant::now();
+                }
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(trigger) => {
+                        force |= trigger;
+                        while let Ok(more) = rx.try_recv() {
+                            force |= more;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                }
+
+                if let Some(m) = mgr.as_ref() {
+                    backend.ensure_vir_port_neighbors_with(m, force);
+                } else {
+                    // netlink 完全不可用时，逐个走旧命令兜底
+                    let ips: Vec<Ipv4Addr> = {
+                        let st = backend.vir_port_state.lock().unwrap();
+                        st.latest
+                            .iter()
+                            .filter(|r| r.dest_ip != 0)
+                            .map(|r| Ipv4Addr::from(u32::from_be(r.dest_ip)))
+                            .collect()
+                    };
+                    for ip in ips {
+                        backend.ensure_one_neighbor_legacy(ip, force);
+                    }
+                }
             }
         });
     }
