@@ -369,8 +369,17 @@ static __always_inline int xdp_fib_tx(struct xdp_md *ctx, void *eth,
     fib.ipv4_dst    = dst_ip;
 
     long ret = bpf_fib_lookup(ctx, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
-    if (ret != BPF_FIB_LKUP_RET_SUCCESS)
+    if (ret != BPF_FIB_LKUP_RET_SUCCESS) {
+        // debug_stats[8]: FIB 查路失败（常见于邻居表项缺失，内核不会触发 ARP）
+        __u32 k8 = 8;
+        __u64 *c8 = bpf_map_lookup_elem(&debug_stats, &k8);
+        if (c8) (*c8)++;
         return XDP_PASS;
+    }
+    // debug_stats[9]: FIB 查路成功（即将 XDP_TX 发出）
+    __u32 k9 = 9;
+    __u64 *c9 = bpf_map_lookup_elem(&debug_stats, &k9);
+    if (c9) (*c9)++;
 
     __builtin_memcpy(eh->h_source, fib.smac, 6);
     __builtin_memcpy(eh->h_dest, fib.dmac, 6);
