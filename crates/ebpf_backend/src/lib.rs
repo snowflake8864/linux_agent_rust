@@ -70,6 +70,8 @@ pub struct EbpfBackend {
     proc_detection_enabled: AtomicBool,
     /// 防护模式 (对应 *_PROTECT 配置): false=监控, true=保护
     file_protect: bool,
+    /// 防篡改目录操作开关（feature_switches[2]）：false=目录创建/删除不受防篡改约束
+    tamper_dir_guard: bool,
     proc_protect: bool,
     pub interface: String,
     pub engine: String,
@@ -574,6 +576,7 @@ impl EbpfBackend {
         file_enabled: bool,
         file_switch: bool,
         file_protect: bool,
+        tamper_dir_guard: bool,
         proc_enabled: bool,
         proc_switch: bool,
         proc_protect: bool,
@@ -680,6 +683,7 @@ impl EbpfBackend {
             proc_switch: AtomicBool::new(proc_switch),
             proc_detection_enabled: AtomicBool::new(false),
             file_protect,
+            tamper_dir_guard,
             proc_protect,
             interface: interface.to_string(),
             engine: engine.to_string(),
@@ -1276,6 +1280,8 @@ impl EbpfBackend {
             if let Some(bpf) = loader.file_bpf_mut() {
                 ModularLoader::enable_feature(bpf, 0, self.file_switch)?;
                 ModularLoader::set_global_mode(bpf, 0, self.file_protect)?;
+                // feature_switches[2]：防篡改是否管理目录创建/删除（默认关闭）
+                ModularLoader::enable_feature(bpf, 2, self.tamper_dir_guard)?;
                 // 写入 agent 自身 PID，防止自保规则阻断 agent 的文件操作（如写 net_info.ini）
                 ModularLoader::set_agent_pid(bpf, std::process::id())?;
                 if let Some(map) = bpf.take_map("event_ringbuf") {
@@ -5961,6 +5967,19 @@ impl SecurityBackend for EbpfBackend {
     ) -> Result<(), String> {
         self.sync_runtime_switches(file_switch, proc_switch, file_protect, proc_protect);
         self.set_extort_switches(extortion_switch, extortion_protect);
+        Ok(())
+    }
+
+    fn sync_tamper_dir_guard(&self, enabled: bool) -> Result<(), String> {
+        if !self.file_loaded {
+            return Ok(());
+        }
+        let mut loader = self.loader.lock().map_err(|e| e.to_string())?;
+        if let Some(bpf) = loader.file_bpf_mut() {
+            if let Err(e) = ModularLoader::enable_feature(bpf, 2, enabled) {
+                return Err(e.to_string());
+            }
+        }
         Ok(())
     }
 
