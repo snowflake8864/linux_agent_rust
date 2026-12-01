@@ -4,7 +4,8 @@
 # 用法:
 #   ./test_grpc.sh              # 交互式菜单选择
 #   ./test_grpc.sh <编号>        # 直接测试指定接口 (1-34, 35/bpf, s1-s9, vf, vr)
-#   ./test_grpc.sh bpf           # 查看 BPF 层真实策略（按分类清晰展示）
+#   ./test_grpc.sh bpf           # 查看 BPF 层真实策略（全部 5 类）
+#   ./test_grpc.sh bpf <分类>    # 分类查看: switch|proc|file|extort|net|list
 #   ./test_grpc.sh all           # 测试全部只读接口 (1-34)
 #   ./test_grpc.sh write         # 测试写接口（需离线模式）
 #   ./test_grpc.sh stream        # 测试流式接口 (17, 18, s1-s6, vf, vr)
@@ -149,7 +150,10 @@ show_test_help() {
                echo "    分类展示: 开关/模式、进程规则、文件防篡改、自保护、勒索防护、网络管控"
                echo "    将 action/mode/ops/IP/端口翻译为中文，避免只看十六进制"
                echo "    依赖: bpftool + python3 + root/CAP_BPF"
-               echo "    用法: $0 bpf  或  $0 35" ;;
+               echo "    用法: $0 bpf  或  $0 35  (全部分类)"
+               echo "    $0 bpf switch  开关/运行状态    $0 bpf proc   进程管控"
+               echo "    $0 bpf file    文件防篡改/自保护 $0 bpf extort 勒索防护"
+               echo "    $0 bpf net     网络管控          $0 bpf list   仅列 map 概要" ;;
         s1)    echo -e "${CYAN}[s1] VirusScan流${NC} — 病毒扫描双向流 (StreamControl)"
                echo "    双向流式接口，客户端发送扫描指令，服务端返回扫描结果"
                echo "    用法: $0 s1" ;;
@@ -374,8 +378,18 @@ print_result() {
 # 说明: gRPC 只能查“用户态策略 JSON”和单条进程规则；真正的策略在内核 BPF map 中。
 #       本功能用 bpftool 读取真实 map，并按业务语义翻译成中文输出。
 show_bpf_policies() {
+    local category="${1:-all}"
+    case "$category" in
+        all|switch|proc|file|extort|net|list) ;;
+        *)
+            echo -e "${RED}未知 BPF 分类: $category${NC}"
+            echo "可用: all(全部) switch(开关/状态) proc(进程) file(文件/自保护) extort(勒索) net(网络) list(仅列map)"
+            return 1
+            ;;
+    esac
+
     echo ""
-    echo -e "${CYAN}===== BPF 层策略总览 =====${NC}"
+    echo -e "${CYAN}===== BPF 层策略总览 [${category}] =====${NC}"
 
     local mode_json effective mode iface
     mode_json=$(grpc_call_raw backend.proto backend.BackendService GetBackendMode '{}' 2>/dev/null)
@@ -406,6 +420,8 @@ show_bpf_policies() {
 
     BPFTOOL="$(command -v bpftool)" \
     BPF_VIEW_MAX_ROWS="${BPF_VIEW_MAX_ROWS:-200}" \
+    BPF_VIEW_CATEGORY="$category" \
+    BPF_VIEW_LIST_ONLY="$([ "$category" = list ] && echo 1 || echo 0)" \
     python3 - <<'PY'
 import ipaddress
 import json
@@ -415,6 +431,8 @@ import subprocess
 
 BPFTool = os.environ.get("BPFTOOL", "bpftool")
 MAX_ROWS = int(os.environ.get("BPF_VIEW_MAX_ROWS", "200"))
+CATEGORY = os.environ.get("BPF_VIEW_CATEGORY", "all")
+LIST_ONLY = os.environ.get("BPF_VIEW_LIST_ONLY", "0") == "1"
 
 WATCH = [
     ("运行状态 / 开关", ["feature_switches", "global_modes", "extort_switches",
@@ -429,7 +447,24 @@ WATCH = [
     ("网络管控", ["block_rules", "pkt_mod_rules", "vir_port_rules",
                 "saddr_block_rules", "business_ports", "server_ips", "server_ips6"]),
 ]
-ALL_NAMES = set(n for _, names in WATCH for n in names)
+WATCH_BY_TITLE = {title: names for title, names in WATCH}
+CATEGORY_TITLE = {
+    "switch": "运行状态 / 开关",
+    "proc": "进程管控",
+    "file": "文件防篡改 / 自保护",
+    "extort": "勒索防护",
+    "net": "网络管控",
+}
+if CATEGORY == "all":
+    WATCH_VIEW = WATCH
+elif CATEGORY in CATEGORY_TITLE:
+    title = CATEGORY_TITLE[CATEGORY]
+    WATCH_VIEW = [(title, WATCH_BY_TITLE[title])]
+else:  # list 模式：只列 map 概要
+    WATCH_VIEW = []
+
+NAME_VIEW = WATCH if CATEGORY == "list" else WATCH_VIEW
+ALL_NAMES = set(n for _, names in NAME_VIEW for n in names)
 SHORT_TO_FULL = {n[:15]: n for n in ALL_NAMES}
 
 ACTION = {0: "白/允许", 1: "黑/拒绝"}
@@ -493,6 +528,19 @@ def as_bytes(x):
         except ValueError:
             return b""
     return scalar(x).to_bytes(4, "little", signed=False)
+
+
+def key_int(k, kb, size=4):
+    """bpftool 的 key 字节按小端存放，按宽度还原整数（不能只取首字节）"""
+    if isinstance(k, dict):
+        f = k.get("formatted")
+        if isinstance(f, dict) and "key" in f:
+            return scalar(f["key"])
+        if "key" in k:
+            return key_int(k["key"], as_bytes(k["key"]), size)
+    if len(kb) >= size:
+        return int.from_bytes(kb[:size], "little", signed=False)
+    return scalar(k)
 
 
 def gv(d, buf, name, off, fmt):
@@ -560,16 +608,16 @@ def decode(name, k, v):
     kb, vb = as_bytes(k), as_bytes(v)
 
     if name == "feature_switches":
-        idx = scalar(k)
+        idx = key_int(k, kb, 4)
         label = {0: "file_agent", 1: "proc_agent", 2: "net_agent"}.get(idx, str(idx))
         return ["索引", "模块", "状态"], [idx, label, "启用" if scalar(v) else "关闭"]
     if name == "global_modes":
-        idx = scalar(k)
+        idx = key_int(k, kb, 4)
         label = {0: "file_agent", 1: "proc_agent", 2: "net_agent"}.get(idx, str(idx))
         val = scalar(v)
         return ["索引", "模块", "模式"], [idx, label, "保护" if val else "监控"]
     if name == "extort_switches":
-        idx = scalar(k)
+        idx = key_int(k, kb, 4)
         label = {0: "勒索开关", 1: "拦截模式"}.get(idx, str(idx))
         val = scalar(v)
         return ["索引", "含义", "状态"], [idx, label, "开启" if val else "关闭"]
@@ -603,7 +651,7 @@ def decode(name, k, v):
         mode = gv(vd, vb, "mode", 1, "<B")
         return ["模式串", "动作", "模式"], [pat or "-", ACTION.get(act, str(act)), MODE.get(mode, str(mode))]
     if name in ("agent_pids", "protected_pids"):
-        return ["PID", "状态"], [scalar(k), "允许/受保护" if scalar(v) else "无"]
+        return ["PID", "状态"], [key_int(k, kb, 4), "允许/受保护" if scalar(v) else "无"]
 
     if name in ("dir_policies", "file_policies"):
         dev = gv(kd, kb, "dev", 0, "<Q")
@@ -648,13 +696,13 @@ def decode(name, k, v):
         return ["dev", "inode", "允许规则位图"], [dev, ino, scalar(v)]
 
     if name == "block_rules":
-        return ["端口", "状态"], [scalar(k), "阻断" if scalar(v) else "放行"]
+        return ["端口", "状态"], [key_int(k, kb, 4), "阻断" if scalar(v) else "放行"]
     if name == "saddr_block_rules":
-        return ["源IP", "状态"], [ip_net(scalar(k)), "阻断" if scalar(v) else "放行"]
+        return ["源IP", "状态"], [ip_net(key_int(k, kb, 4)), "阻断" if scalar(v) else "放行"]
     if name == "business_ports":
-        return ["业务端口", "状态"], [scalar(k), "有效" if scalar(v) else "无效"]
+        return ["业务端口", "状态"], [key_int(k, kb, 2), "有效" if scalar(v) else "无效"]
     if name == "server_ips":
-        return ["服务器IP", "状态"], [ip_host(scalar(k)), "过滤" if scalar(v) else "无效"]
+        return ["服务器IP", "状态"], [ip_host(key_int(k, kb, 4)), "过滤" if scalar(v) else "无效"]
     if name == "server_ips6":
         addr = gb(kd, kb, "addr", 0, 16)
         try:
@@ -677,7 +725,7 @@ def decode(name, k, v):
         if ndst:
             rule += " -> %s" % ip_net(ndst)
         return ["索引", "协议", "规则", "目的地址", "保持原端口", "告警级"], [
-            scalar(k), PROTO.get(proto, str(proto)), rule,
+            key_int(k, kb, 4), PROTO.get(proto, str(proto)), rule,
             ip_net(dst) if dst else "任意", "是" if keep else "否", alarm,
         ]
     if name == "pkt_mod_rules":
@@ -751,8 +799,15 @@ else:
             item["name_full"] = full
             item["name_raw"] = raw
             related.append(item)
-    print("  内核中匹配到 %d 个相关 BPF map" % len(related))
-    for category, names in WATCH:
+    if CATEGORY != "list":
+        print("  内核中匹配到 %d 个相关 BPF map" % len(related))
+    if CATEGORY == "list":
+        print("  内核中匹配到 %d 个相关 BPF map（仅概要，可用 bpf <分类> 查看内容）" % len(related))
+        for m in related:
+            print("  [%s] id=%s type=%s max_entries=%s" % (
+                m.get("name_full", "?"), m.get("id", "?"),
+                m.get("type", "?"), m.get("max_entries", "?")))
+    for category, names in WATCH_VIEW:
         group = [m for m in related if m.get("name_full") in names]
         if not group:
             continue
@@ -1272,7 +1327,7 @@ show_menu() {
     echo -e "${CYAN}║${NC}  32) ProcRuleQuery(进程白/黑名单表查询)                      ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  33) PortKnock(单包敲门SPA中继)                              ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  34) GetToken(获取认证Token)                                 ${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}  35) BPF策略总览(真实map,需root)  bpf=同35                   ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  35) BPF策略总览(真实map,需root)  bpf <分类> 分类查看       ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  s1) VirusScan流(StreamControl)                              ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  s2) 扫描Ping   s3) 停止   s4) 暂停   s5) 恢复   s6) 处置   ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  s7) 隔离区(未还原)  s8) 隔离区(全部)  s9) 隔离区(按病毒名) ${CYAN}║${NC}"
@@ -1339,6 +1394,11 @@ run_all_stream() {
 
 case "${1:-menu}" in
     menu|"")
+        if ! command -v grpcurl >/dev/null 2>&1; then
+            echo -e "${RED}错误: 未找到 grpcurl 客户端，无法执行 gRPC 测试${NC}"
+            echo "请先安装 grpcurl（aarch64 机器用 linux_arm64 版本）"
+            exit 1
+        fi
         if ! grpcurl -plaintext -emit-defaults -import-path "$PROTO_DIR" \
             -proto common.proto -proto agent_status.proto \
             -d '{}' -connect-timeout 2 -max-time 3 \
@@ -1406,6 +1466,12 @@ case "${1:-menu}" in
             if [[ "$choice" =~ ^(33)[[:space:]]+(\{.*\})$ ]]; then
                 json="${BASH_REMATCH[2]}"
                 grpc_call "单包敲门(自定义)" port_knock.proto port_knock.PortKnockService PortKnock "$json"
+                continue
+            fi
+
+            # ── 预检查: bpf <分类> → 分类查看 BPF map ──
+            if [[ "$choice" =~ ^bpf[[:space:]]+(.+)$ ]]; then
+                show_bpf_policies "${BASH_REMATCH[1]}"
                 continue
             fi
 
@@ -1503,7 +1569,7 @@ case "${1:-menu}" in
                     echo "  32) ProcRuleQuery(进程白/黑名单表查询)"
                     echo "  33) PortKnock(单包敲门SPA中继)"
                     echo "  34) GetToken(获取认证Token)"
-                    echo "  35) BPF策略总览(真实map)  bpf) 同 35"
+                    echo "  35) BPF策略总览(真实map)  bpf <分类> 分类查看"
                     echo "  s1) VirusScan流(启动)  s2) Ping  s3) 停止  s4) 暂停  s5) 恢复  s6) 处置"
                     echo "  s7) 隔离区(未还原)  s8) 隔离区(全部)  s9) 隔离区(按病毒名)"
                     echo "  vf) 病毒扫描完整流程(启动→暂停→恢复→停止)  vr) 病毒扫描递归完整性"
@@ -1527,7 +1593,9 @@ case "${1:-menu}" in
                     echo ""
                     echo -e "${CYAN}── 快捷命令 ──${NC}"
                     echo "  all    测试全部只读 (1-34)"
-                    echo "  bpf    查看 BPF 层真实策略 (同 35，需 root)"
+                    echo "  bpf <分类>  分类查看 BPF 层真实策略 (需 root)"
+                    echo "    分类: switch 开关/状态  proc 进程  file 文件/自保护"
+                    echo "          extort 勒索  net 网络  list 仅列 map 概要"
                     echo "  write  测试全部写 (w1-w17, 需离线模式)"
                     echo "  stream 测试全部流式 (17, 18, s1-s6, vf, vr)"
                     echo "  full   测试全部 (读写+流)"
@@ -1600,7 +1668,7 @@ case "${1:-menu}" in
             "$GRPC_ADDR" alert.AlertService/SubscribeAlerts 2>&1 || true
         echo -e "${GREEN}监听结束${NC}"
         ;;
-    ?|help|-h|--help)
+    \?|help|-h|--help)
         echo "用法: $0 [选项]"
         echo ""
         echo "── 交互模式 ──"
@@ -1609,7 +1677,8 @@ case "${1:-menu}" in
         echo ""
         echo "  交互菜单内可用命令:"
         echo "    1-34, s1-s9    测试指定只读/流式接口"
-        echo "    35 / bpf       查看 BPF 层真实策略（需 root + bpftool）"
+        echo "    35 / bpf       查看 BPF 层真实策略全部 5 类（需 root + bpftool）"
+        echo "    bpf <分类>     分类查看: switch|proc|file|extort|net|list"
         echo "    vf, vr          病毒扫描完整流程 / 递归完整性"
         echo "    03b,14b/14c/14d,23b  filter_status 过滤测试"
         echo "    w1-w17          测试指定写接口"
@@ -1630,7 +1699,11 @@ case "${1:-menu}" in
         echo "  $0 vf            病毒扫描完整流程（启动→暂停→恢复→停止）"
         echo "  $0 vr            病毒扫描递归完整性（多级子目录）"
         echo "  $0 w8            直接测试 CreateBackup"
-        echo "  $0 bpf           查看 BPF 层策略（分类清晰展示，需 root）"
+        echo "  $0 bpf           查看 BPF 层策略全部 5 类（需 root）"
+        echo "  $0 bpf switch    只看开关/运行状态"
+        echo "  $0 bpf proc      只看进程管控      $0 bpf file    只看文件/自保护"
+        echo "  $0 bpf extort    只看勒索防护      $0 bpf net     只看网络管控"
+        echo "  $0 bpf list      只列相关 BPF map 概要，不 dump 内容"
         echo "  $0 all           测试全部只读接口 (1-34)"
         echo "  $0 write         测试全部写接口 (w1-w17)"
         echo "  $0 stream        测试流式接口 (17, 18, s1-s6, vf, vr)"
@@ -1665,7 +1738,7 @@ case "${1:-menu}" in
     vf) test_virus_full_flow; print_result ;;
     vr) test_virus_recursion; print_result ;;
     34) test_34; print_result ;;
-    35|bpf) show_bpf_policies ;;
+    35|bpf) show_bpf_policies "${2:-all}" ;;
     32) if [ -n "$2" ]; then
             grpc_call "进程规则查询(自定义)" proc_diag.proto proc_diag.ProcDiagService QueryProcessRule "$2"
         else
@@ -1694,7 +1767,7 @@ case "${1:-menu}" in
             "test_$(printf '%02d' "$arg")"
         else
             echo "无效参数: $1"
-            echo "用法: $0 [?|help|all|write|stream|full|listen|<1-35>|bpf|s1-s9|vf|vr|w1-w17|menu]"
+            echo "用法: $0 [?|help|all|write|stream|full|listen|<1-35>|bpf|bpf <分类>|s1-s9|vf|vr|w1-w17|menu]"
             echo "试试: $0 ?  查看完整帮助"
             exit 1
         fi
