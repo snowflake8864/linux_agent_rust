@@ -431,13 +431,6 @@ impl NeighManager {
         })
     }
 
-    fn fmt_mac(mac: &[u8]) -> String {
-        mac.iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<Vec<_>>()
-            .join(":")
-    }
-
     /// 等价于 `ip route get <dst>`：返回 (网关, 出接口 ifindex)。
     /// 直连目标没有网关，网关位置返回 None，用目标 IP 本身作为邻居对象。
     fn resolve_next_hop(&self, dst: Ipv4Addr) -> Result<(Option<Ipv4Addr>, u32), String> {
@@ -907,13 +900,8 @@ impl EbpfBackend {
             Some(NeighbourState::Permanent)
         );
         if !already_permanent {
+            // 成功是常态（含 5 分钟强制刷新），不打印；失败由 Err 触发回退告警。
             mgr.replace_permanent(neigh_ip, oif, &mac)?;
-            info!(
-                "[EbpfBackend] 虚开端口邻居已固化: {} -> {} dev {}",
-                ip_s,
-                NeighManager::fmt_mac(&mac),
-                self.interface
-            );
         }
         Ok(())
     }
@@ -985,10 +973,7 @@ impl EbpfBackend {
                     ])
                     .status()
                 {
-                    Ok(s) if s.success() => info!(
-                        "[EbpfBackend] 虚开端口邻居已固化: {} -> {} dev {}",
-                        ip_s, mac, self.interface
-                    ),
+                    Ok(s) if s.success() => {} // 成功是常态，不打印
                     other => warn!(
                         "[EbpfBackend] 固化虚开端口邻居失败 {} -> {}: {:?}",
                         neigh_ip_s, mac, other
