@@ -327,6 +327,7 @@ async fn main() -> std::io::Result<()> {
                 ebpf.start_net_event_reader();
                 // 启动对内/对外通信 ring buffer reader（netlog_events → syslog 队列）
                 ebpf.start_netlog_event_reader();
+                ebpf.start_vir_port_neigh_resolver();
                 ebpf.start_dns_event_reader();
                 ebpf.start_container_scan_loop();
                 // 自保后门：Unix socket .self.sock，口令 `veda <YYYY+MD+1> 0` 关自保（复刻驱动 /proc/osec/self）
@@ -440,6 +441,7 @@ async fn main() -> std::io::Result<()> {
                                         ebpf.start_file_event_reader();
                                         ebpf.start_net_event_reader();
                                         ebpf.start_netlog_event_reader();
+                                        ebpf.start_vir_port_neigh_resolver();
                 ebpf.start_dns_event_reader();
                                         ebpf.start_container_scan_loop();
                                         // 自保后门：Unix socket .self.sock（复刻驱动 /proc/osec/self）
