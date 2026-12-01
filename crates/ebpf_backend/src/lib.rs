@@ -148,6 +148,8 @@ pub struct EbpfBackend {
     saddr_latest: Mutex<Vec<String>>,
     /// 动态阻断总开关（对应驱动 net_block_enable / write_netblock_switch）
     netblock_enabled: AtomicBool,
+    /// 虚开端口邻居维护线程是否已启动（防止重复启动）
+    neigh_resolver_started: AtomicBool,
     /// 上次容器 overlay 补扫时间戳（秒），节流用：300 秒内不重复扫描
     last_overlay_rescan: std::sync::atomic::AtomicU64,
     /// 动态容器 cgroup 收集器：cgid -> 容器（仅 eBPF 模式存在）
@@ -546,6 +548,7 @@ impl EbpfBackend {
             saddr_block_keys: Mutex::new(Vec::new()),
             saddr_latest: Mutex::new(Vec::new()),
             netblock_enabled: AtomicBool::new(false),
+            neigh_resolver_started: AtomicBool::new(false),
             last_overlay_rescan: std::sync::atomic::AtomicU64::new(0),
             container_watcher,
         };
@@ -630,7 +633,140 @@ impl EbpfBackend {
         meta.set(0u32, &count, 0)
             .map_err(|e| format!("vir_port_meta update: {}", e))?;
         info!("[EbpfBackend] ✅ 虚拟开端口下发完成: {} 条区间规则", count);
+        drop(meta);
+        drop(bpf);
+        drop(loader);
+        drop(st);
+        // 规则刚变更，立即探测一次重定向目标的邻居，避免首包因邻居缺失被丢弃。
+        self.ensure_vir_port_neighbors(false);
         Ok(())
+    }
+
+    /// 确保虚开端口重定向目标的邻居表项存在。
+    /// XDP 的 bpf_fib_lookup 不会触发 ARP；邻居缺失时 xdp_fib_tx 退回 XDP_PASS，
+    /// 改写后源 IP 为本机的包会被 rp_filter 丢弃，表现为连接超时。
+    fn ensure_vir_port_neighbors(&self, force_refresh: bool) {
+        let ips: Vec<Ipv4Addr> = {
+            let st = self.vir_port_state.lock().unwrap();
+            st.latest
+                .iter()
+                .filter(|r| r.dest_ip != 0)
+                .map(|r| Ipv4Addr::from(u32::from_be(r.dest_ip)))
+                .collect()
+        };
+        for ip in ips {
+            self.ensure_one_neighbor(ip, force_refresh);
+        }
+    }
+
+    /// 为单个重定向目标（或其跨网段网关）解析并固化邻居项。
+    fn ensure_one_neighbor(&self, ip: Ipv4Addr, force_refresh: bool) {
+        let ip_s = ip.to_string();
+        // 跨网段时 FIB 查的是网关 MAC，先解析下一跳
+        let mut neigh_ip_s = ip_s.clone();
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["route", "get", &ip_s])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(via) = text
+                .split_whitespace()
+                .skip_while(|w| *w != "via")
+                .nth(1)
+            {
+                neigh_ip_s = via.to_string();
+            }
+        }
+
+        let show_neigh = || -> String {
+            std::process::Command::new("ip")
+                .args(["neigh", "show", &neigh_ip_s])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default()
+        };
+
+        let mut text = show_neigh();
+        if force_refresh && text.contains("PERMANENT") {
+            let _ = std::process::Command::new("ip")
+                .args(["neigh", "delete", &neigh_ip_s, "dev", &self.interface])
+                .status();
+            text = show_neigh();
+        }
+
+        let has_mac = text.contains("lladdr")
+            && !text.contains("INCOMPLETE")
+            && !text.contains("FAILED");
+        if !has_mac {
+            // ping 会触发 ARP 请求；即使 ICMP 被禁，ARP 成功即可建立邻居项
+            let _ = std::process::Command::new("ping")
+                .args(["-c", "1", "-W", "1", &neigh_ip_s])
+                .output();
+            text = show_neigh();
+        }
+
+        let mac = text
+            .split_whitespace()
+            .skip_while(|w| *w != "lladdr")
+            .nth(1)
+            .map(|s| s.to_string());
+        match mac {
+            Some(mac) if !text.contains("PERMANENT") => {
+                match std::process::Command::new("ip")
+                    .args([
+                        "neigh",
+                        "replace",
+                        &neigh_ip_s,
+                        "lladdr",
+                        &mac,
+                        "dev",
+                        &self.interface,
+                        "nud",
+                        "permanent",
+                    ])
+                    .status()
+                {
+                    Ok(s) if s.success() => info!(
+                        "[EbpfBackend] 虚开端口邻居已固化: {} -> {} dev {}",
+                        ip_s, mac, self.interface
+                    ),
+                    other => warn!(
+                        "[EbpfBackend] 固化虚开端口邻居失败 {} -> {}: {:?}",
+                        neigh_ip_s, mac, other
+                    ),
+                }
+            }
+            Some(_) => {}
+            None => warn!(
+                "[EbpfBackend] 虚开端口重定向目标无法解析邻居: {} (下一跳 {})",
+                ip_s, neigh_ip_s
+            ),
+        }
+    }
+
+    /// 启动虚开端口邻居维护线程：每 15s 巡检，每 5 分钟强制重解析（覆盖 MAC 变化）。
+    pub fn start_vir_port_neigh_resolver(self: &Arc<Self>) {
+        if !self.net_loaded
+            || self
+                .neigh_resolver_started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return;
+        }
+        let backend = self.clone();
+        std::thread::spawn(move || {
+            info!("[EbpfBackend] 虚开端口邻居维护线程已启动");
+            let mut last_force = std::time::Instant::now();
+            loop {
+                let force = last_force.elapsed() >= std::time::Duration::from_secs(300);
+                if force {
+                    last_force = std::time::Instant::now();
+                }
+                backend.ensure_vir_port_neighbors(force);
+                std::thread::sleep(std::time::Duration::from_secs(15));
+            }
+        });
     }
 
     /// 将 saddr_latest 刷入 net_agent 的 saddr_block_rules map。

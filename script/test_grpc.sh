@@ -5,7 +5,7 @@
 #   ./test_grpc.sh              # 交互式菜单选择
 #   ./test_grpc.sh <编号>        # 直接测试指定接口 (1-34, 35/bpf, s1-s9, vf, vr)
 #   ./test_grpc.sh bpf           # 查看 BPF 层真实策略（全部 5 类）
-#   ./test_grpc.sh bpf <分类>    # 分类查看: switch|proc|file|extort|net|list
+#   ./test_grpc.sh bpf <分类>    # 分类查看: switch|proc|file|extort|net|list|stats
 #   ./test_grpc.sh all           # 测试全部只读接口 (1-34)
 #   ./test_grpc.sh write         # 测试写接口（需离线模式）
 #   ./test_grpc.sh stream        # 测试流式接口 (17, 18, s1-s6, vf, vr)
@@ -153,7 +153,8 @@ show_test_help() {
                echo "    用法: $0 bpf  或  $0 35  (全部分类)"
                echo "    $0 bpf switch  开关/运行状态    $0 bpf proc   进程管控"
                echo "    $0 bpf file    文件防篡改/自保护 $0 bpf extort 勒索防护"
-               echo "    $0 bpf net     网络管控          $0 bpf list   仅列 map 概要" ;;
+               echo "    $0 bpf net     网络管控          $0 bpf list   仅列 map 概要"
+               echo "    $0 bpf stats   查看 debug_stats（含 FIB 失败/成功计数）" ;;
         s1)    echo -e "${CYAN}[s1] VirusScan流${NC} — 病毒扫描双向流 (StreamControl)"
                echo "    双向流式接口，客户端发送扫描指令，服务端返回扫描结果"
                echo "    用法: $0 s1" ;;
@@ -380,7 +381,7 @@ print_result() {
 show_bpf_policies() {
     local category="${1:-all}"
     case "$category" in
-        all|switch|proc|file|extort|net|list) ;;
+        all|switch|proc|file|extort|net|list|stats) ;;
         *)
             echo -e "${RED}未知 BPF 分类: $category${NC}"
             echo "可用: all(全部) switch(开关/状态) proc(进程) file(文件/自保护) extort(勒索) net(网络) list(仅列map)"
@@ -428,6 +429,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 
 BPFTool = os.environ.get("BPFTOOL", "bpftool")
 MAX_ROWS = int(os.environ.get("BPF_VIEW_MAX_ROWS", "200"))
@@ -782,6 +784,36 @@ def print_entries(name, entries):
     if len(entries) > MAX_ROWS:
         print("    ... 仅显示前 %d 条，共 %d 条（可调 BPF_VIEW_MAX_ROWS）" % (MAX_ROWS, len(entries)))
 
+
+if CATEGORY == "stats":
+    labels = {
+        0: "入口总包数", 1: "保留", 2: "保留", 3: "保留",
+        4: "未命中规则", 5: "命中改写规则", 6: "进入转发流程",
+        7: "IP 改写(DNAT)", 8: "FIB 查路失败(邻居缺失等)",
+        9: "FIB 成功(即将 XDP_TX)",
+    }
+    allmaps, err = run_bpf(["-j", "map", "list"])
+    if err:
+        print("  %s" % err)
+    else:
+        if not isinstance(allmaps, list):
+            allmaps = allmaps.get("maps", []) if isinstance(allmaps, dict) else []
+        sid = next((m.get("id") for m in allmaps if m.get("name") == "debug_stats"), None)
+        if sid is None:
+            print("  未找到 debug_stats map")
+        else:
+            dump, err = run_bpf(["-j", "map", "dump", "id", str(sid)])
+            if err:
+                print("  读取 debug_stats 失败: %s" % err)
+            else:
+                if isinstance(dump, dict):
+                    dump = dump.get("values", [])
+                print("  debug_stats (id=%s):" % sid)
+                for item in dump or []:
+                    f = item.get("formatted", {})
+                    k = f.get("key", 0)
+                    print("    [%2d] %-28s %s" % (k, labels.get(k, "未标注"), f.get("value", 0)))
+    sys.exit(0)
 
 maps, err = run_bpf(["-j", "map", "list"])
 if err:
@@ -1595,7 +1627,7 @@ case "${1:-menu}" in
                     echo "  all    测试全部只读 (1-34)"
                     echo "  bpf <分类>  分类查看 BPF 层真实策略 (需 root)"
                     echo "    分类: switch 开关/状态  proc 进程  file 文件/自保护"
-                    echo "          extort 勒索  net 网络  list 仅列 map 概要"
+                    echo "          extort 勒索  net 网络  list 仅列 map 概要  stats FIB 计数"
                     echo "  write  测试全部写 (w1-w17, 需离线模式)"
                     echo "  stream 测试全部流式 (17, 18, s1-s6, vf, vr)"
                     echo "  full   测试全部 (读写+流)"
@@ -1678,7 +1710,7 @@ case "${1:-menu}" in
         echo "  交互菜单内可用命令:"
         echo "    1-34, s1-s9    测试指定只读/流式接口"
         echo "    35 / bpf       查看 BPF 层真实策略全部 5 类（需 root + bpftool）"
-        echo "    bpf <分类>     分类查看: switch|proc|file|extort|net|list"
+        echo "    bpf <分类>     分类查看: switch|proc|file|extort|net|list|stats"
         echo "    vf, vr          病毒扫描完整流程 / 递归完整性"
         echo "    03b,14b/14c/14d,23b  filter_status 过滤测试"
         echo "    w1-w17          测试指定写接口"
@@ -1704,6 +1736,7 @@ case "${1:-menu}" in
         echo "  $0 bpf proc      只看进程管控      $0 bpf file    只看文件/自保护"
         echo "  $0 bpf extort    只看勒索防护      $0 bpf net     只看网络管控"
         echo "  $0 bpf list      只列相关 BPF map 概要，不 dump 内容"
+        echo "  $0 bpf stats     查看 debug_stats（含 FIB 失败/成功计数）"
         echo "  $0 all           测试全部只读接口 (1-34)"
         echo "  $0 write         测试全部写接口 (w1-w17)"
         echo "  $0 stream        测试流式接口 (17, 18, s1-s6, vf, vr)"
