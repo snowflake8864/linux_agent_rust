@@ -133,6 +133,12 @@ pub trait SecurityBackend: Send + Sync {
         Ok(())
     }
 
+    /// eBPF 模式：切换防篡改是否管理目录创建/删除（feature_switches[2]）。
+    /// driver/noop 模式默认空操作，保持原有驱动行为。
+    fn sync_tamper_dir_guard(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     // ── 其他 /proc/osec ──
     fn emit_docker_event(&self, kind: u8, flag: u8, pid: i32) -> Result<(), String>;
     fn clear_docker_rt(&self) -> Result<(), String>;
