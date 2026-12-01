@@ -299,7 +299,7 @@ async fn main() -> std::io::Result<()> {
                 log_info!("[eBPF] 创建 EbpfBackend (bpf_dir=/opt/osec/bpf)...");
                 let ebpf = Arc::new(EbpfBackend::new(
                     "/opt/osec/bpf",
-                    file_enabled, cfg.file_switch, cfg.file_protect,
+                    file_enabled, cfg.file_switch, cfg.file_protect, cfg.tamper_dir_guard,
                     proc_enabled, cfg.proc_switch, cfg.proc_protect,
                     extortion_switch, extortion_protect,
                     net_enabled,
@@ -424,7 +424,7 @@ async fn main() -> std::io::Result<()> {
                         } else {
                             match EbpfBackend::new(
                                 "/opt/osec/bpf",
-                                file_enabled, cfg.file_switch, cfg.file_protect,
+                                file_enabled, cfg.file_switch, cfg.file_protect, cfg.tamper_dir_guard,
                                 proc_enabled, cfg.proc_switch, cfg.proc_protect,
                                 extortion_switch, extortion_protect,
                                 net_enabled,

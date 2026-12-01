@@ -22,6 +22,9 @@ pub struct NetInfoConfig {
     pub fast_time: u32,
     pub file_protect: bool,
     pub file_switch: bool,
+    /// 防篡改是否管理目录创建/删除：true 时按策略 OP_CREATE/OP_DELETE 位拦截或告警，
+    /// false（默认）时目录操作不受防篡改约束。
+    pub tamper_dir_guard: bool,
     pub dynamic_switch: bool,
     pub log_ip_port: Option<String>,
     pub log_proto: u32,
@@ -432,6 +435,9 @@ impl NetInfoConfig {
         if let Some(value) = ini.get("SERVERINFO", "FILE_SWITCH") {
             config.file_switch = matches!(value.trim(), "1");
         }
+        if let Some(value) = ini.get("SERVERINFO", "TAMPER_DIR_GUARD") {
+            config.tamper_dir_guard = matches!(value.trim(), "1");
+        }
         if let Some(value) = ini.get("SERVERINFO", "DYNAMIC_SWITCH") {
             config.dynamic_switch = matches!(value.trim(), "1");
         }
@@ -823,6 +829,7 @@ impl NetInfoConfig {
         writeln!(file, "FASTTIME={}", self.fast_time)?;
         writeln!(file, "FILE_PROTECT={}", self.file_protect as u8)?;
         writeln!(file, "FILE_SWITCH={}", self.file_switch as u8)?;
+        writeln!(file, "TAMPER_DIR_GUARD={}", self.tamper_dir_guard as u8)?;
         writeln!(
             file,
             "LOGIPPORT={}",

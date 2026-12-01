@@ -290,7 +290,8 @@ pub fn apply_config_diff(old: &NetInfoConfig, new: &NetInfoConfig) -> Result<(),
         b.sync_switches(
             new.file_switch, new.proc_switch, new.file_protect, new.proc_protect,
             new.extortion_switch, new.extortion_protect,
-        )
+        )?;
+        b.sync_tamper_dir_guard(new.tamper_dir_guard)
     })?;
 
     Ok(())
@@ -979,7 +980,8 @@ fn apply_config_diff(&mut self, _old: &NetInfoConfig, new: &NetInfoConfig) -> Re
         b.sync_switches(
             new.file_switch, new.proc_switch, new.file_protect, new.proc_protect,
             new.extortion_switch, new.extortion_protect,
-        )
+        )?;
+        b.sync_tamper_dir_guard(new.tamper_dir_guard)
     })?;
 
     Ok(())

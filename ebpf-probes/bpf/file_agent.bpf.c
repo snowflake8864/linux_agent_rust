@@ -219,6 +219,7 @@ struct {
 #define ACTION_ALLOW 0
 #define ACTION_DENY 1
 #define FEATURE_FILE 0
+#define FEATURE_DIR_GUARD 2  // feature_switches[2]：0=目录不受防篡改约束（默认），1=按策略操作位管控
 #define FILTER_NONE 0
 #define FILTER_SUFFIX 1
 #define FILTER_EXCLUDE_SUFFIX 2
@@ -1276,9 +1277,27 @@ int BPF_PROG(enforce_inode_mkdir, struct inode *dir, struct dentry *dentry, umod
         }
     }
 
-    // 防篡改不管理目录：空目录创建只保留自保与勒索检查。
-    // 目录名不参与 include_file 后缀过滤，避免建/删目录行为不一致。
-    return 0;
+    // 默认（FEATURE_DIR_GUARD=0）：防篡改不管理目录，空目录创建只保留自保与勒索检查。
+    // 开启后：按策略 OP_CREATE 位判断，保护模式阻断、监控模式只告警。
+    if (!feature_enabled(FEATURE_DIR_GUARD) || !feature_enabled(FEATURE_FILE)) {
+        return 0;
+    }
+
+    struct dir_key parent_key;
+    dev_t kdev = BPF_CORE_READ(dir, i_sb, s_dev);
+    parent_key.dev = kernel_dev_to_user(kdev);
+    parent_key.inode = BPF_CORE_READ(dir, i_ino);
+
+    struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &parent_key);
+    if (!policy) return 0;
+    if (!(policy->ops_mask & OP_CREATE)) return 0;
+    if (is_tamper_trusted(policy)) return 0;
+
+    __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
+    int block = (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY);
+    send_monitor_event_nocwd(scratch, EVENT_FILE, filename, block ? 1 : 0,
+                             OP_CREATE, parent_dev, parent_ino);
+    return deny_ret(block);
 }
 
 // 目录型勒索：rename 单独一个轻量程序，避免主 rename verifier 超限。
@@ -1336,6 +1355,26 @@ int BPF_PROG(enforce_inode_rmdir, struct inode *dir, struct dentry *dentry) {
     int er = extort_check(scratch, dentry, 0, OP_DELETE, parent_dev, parent_ino);
     if (er) return er;
 
-    // 防篡改不管理目录：空目录删除只保留自保与勒索检查。
-    return 0;
+    // 默认（FEATURE_DIR_GUARD=0）：防篡改不管理目录，空目录删除只保留自保与勒索检查。
+    // 开启后：按策略 OP_DELETE 位判断，保护模式阻断、监控模式只告警。
+    // 目录只按操作位判断，不套用 include_file/protect_file 的文件后缀过滤。
+    if (!feature_enabled(FEATURE_DIR_GUARD) || !feature_enabled(FEATURE_FILE)) {
+        return 0;
+    }
+
+    struct dir_key key;
+    dev_t kdev = BPF_CORE_READ(dir, i_sb, s_dev);
+    key.dev = kernel_dev_to_user(kdev);
+    key.inode = BPF_CORE_READ(dir, i_ino);
+
+    struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
+    if (!policy) return 0;
+    if (!(policy->ops_mask & OP_DELETE)) return 0;
+    if (is_tamper_trusted(policy)) return 0;
+
+    __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
+    int block = (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY);
+    send_monitor_event(scratch, EVENT_FILE, filename, block ? 1 : 0,
+                       OP_DELETE, parent_dev, parent_ino);
+    return deny_ret(block);
 }
