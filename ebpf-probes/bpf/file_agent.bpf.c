@@ -798,8 +798,10 @@ static __always_inline int extort_check(struct path_buffer *scratch, struct dent
 }
 
 // Look up the dir policy for a rename source/destination and return it
-// only when the rule protects rename and the leaf name matches its filters.
-static __always_inline struct dir_policy *rename_lookup_policy(struct inode *dir, const char *filename) {
+// only when the rule protects rename. 目录不看文件后缀/精确文件名过滤，
+// 否则目录名不带 .txt 时改名/移出保护目录会被放行。
+static __always_inline struct dir_policy *rename_lookup_policy(
+    struct inode *dir, const char *filename, int is_dir) {
     if (!dir) return 0;
     struct dir_key key;
     dev_t kdev = BPF_CORE_READ(dir, i_sb, s_dev);
@@ -808,8 +810,10 @@ static __always_inline struct dir_policy *rename_lookup_policy(struct inode *dir
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
     if (!policy) return 0;
     if (!(policy->ops_mask & OP_RENAME)) return 0;
-    if (!check_exact_match(filename, policy)) return 0;
-    if (!check_suffix(filename, policy)) return 0;
+    if (!is_dir) {
+        if (!check_exact_match(filename, policy)) return 0;
+        if (!check_suffix(filename, policy)) return 0;
+    }
     return policy;
 }
 
@@ -1152,6 +1156,10 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
 
     // 具体文件策略：源文件 inode
     struct inode *old_target = BPF_CORE_READ(old_dentry, d_inode);
+    int old_is_dir = 0;
+    if (old_target) {
+        old_is_dir = ((BPF_CORE_READ(old_target, i_mode) & S_IFMT) == S_IFDIR);
+    }
     if (old_target) {
         struct dir_key fk;
         dev_t fkdev = BPF_CORE_READ(old_target, i_sb, s_dev);
@@ -1199,7 +1207,7 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
     // Source parent policy: deny here blocks moving the file away.
     __builtin_memset(filename, 0, 64);
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(old_dentry, d_name.name));
-    struct dir_policy *policy = rename_lookup_policy(old_dir, filename);
+    struct dir_policy *policy = rename_lookup_policy(old_dir, filename, old_is_dir);
     if (policy && !is_tamper_trusted(policy)) {
         __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
         if (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY) {
@@ -1213,7 +1221,7 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
     // Destination parent policy: deny here blocks moving the file in.
     __builtin_memset(filename, 0, 64);
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(new_dentry, d_name.name));
-    policy = rename_lookup_policy(new_dir, filename);
+    policy = rename_lookup_policy(new_dir, filename, old_is_dir);
     if (policy && !is_tamper_trusted(policy)) {
         __u8 effective_mode = resolve_mode(policy->mode, FEATURE_FILE);
         if (effective_mode == MODE_PROTECT && policy->action == ACTION_DENY) {
