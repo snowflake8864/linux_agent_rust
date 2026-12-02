@@ -23,7 +23,7 @@ use docker::StartDockerMonitor;
 use virus_scan_grpc::StartVirusScanGrpcService;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 
 const PID_FILE: &str = "/var/run/osec_backend.pid";
@@ -166,6 +166,23 @@ fn apply_server_ip_filter(backend: &dyn SecurityBackend, ips: &[std::net::IpAddr
     }
 }
 
+/// 调用 /v1/getSn 刷新 vpn.conf 账号并记录结果（不打印密码）。
+async fn provision_vpn(conf: &str, base_url: &str, token: &str) {
+    match vpn::provision(conf, base_url, token).await {
+        Ok(r) if r.changed => log_info!(
+            "[vpn] 已按 /v1/getSn 更新配置: user={} copsign={}",
+            r.username,
+            r.addr
+        ),
+        Ok(r) => log_info!(
+            "[vpn] /v1/getSn 配置无变化: user={} copsign={}",
+            r.username,
+            r.addr
+        ),
+        Err(e) => log_error!("[vpn] /v1/getSn 获取失败: {}", e),
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     ensure_single_instance(); 
@@ -186,20 +203,6 @@ async fn main() -> std::io::Result<()> {
         }
     }
     log_info!("程序开始启动");
-
-    // VPN 拨号（特定环境先拨 VPN 才能连上服务器）：[VPN] ENABLED=1 时后台拉起拨号子进程并保活
-    {
-        let (vpn_enabled, vpn_helper, vpn_conf, vpn_client_conf) = {
-            let cfg = NETINFO_CONFIG.lock().unwrap();
-            (cfg.vpn.enabled, cfg.vpn.helper.clone(), cfg.vpn.conf_path.clone(), cfg.vpn.client_conf.clone())
-        };
-        if vpn_enabled {
-            log_info!("[vpn] 开关已启用，helper={} conf={}，后台开始拨号", vpn_helper, vpn_conf);
-            vpn::start_background(vpn_helper, vpn_conf, vpn_client_conf);
-        } else {
-            log_info!("[vpn] 开关未启用，跳过 VPN 拨号");
-        }
-    }
 
     // 升级后 KYSEC 恢复：若存在标记文件，说明刚经历一次升级，加白并恢复执行控制
     //kysec_restore_after_upgrade().await;
@@ -224,10 +227,102 @@ async fn main() -> std::io::Result<()> {
 
     // 启动早期同步探测服务器连通性：拿到 token 才算真正在线。
     // 在线则跳过 DB 进程策略加载（交给服务器重推），离线才加载本地表并下发。
-    let online = match online::probe_online(Duration::from_secs(5)).await {
-        Some(_) => { log_info!("[startup] 在线探测成功（拿到 token），跳过 DB 进程策略加载"); true }
-        None => { log_info!("[startup] 在线探测失败（拿不到 token），按离线处理"); false }
+    let startup_token = online::probe_online(Duration::from_secs(5)).await;
+    let online = if startup_token.is_some() {
+        log_info!("[startup] 在线探测成功（拿到 token），跳过 DB 进程策略加载");
+        true
+    } else {
+        log_info!("[startup] 在线探测失败（拿不到 token），按离线处理");
+        false
     };
+
+    // VPN：只有 [auth] 为空（首次部署）才在启动时调 /v1/getSn；已有账号直接拨号。
+    // 拨号认证失败（helper 退出码 4/5）时由后台守护重新获取账号并刷新配置。
+    // 说明：vpn.conf 里的域名解析由 vpn-helper 用 [dns] 完成，管理服务器地址不走这里。
+    {
+        let (vpn_enabled, vpn_helper, vpn_conf, vpn_client_conf, server_url) = {
+            let cfg = NETINFO_CONFIG.lock().unwrap();
+            let base = if cfg.server_ip_port.trim().is_empty() {
+                format!("https://{}:{}", cfg.server_ip, cfg.server_port)
+            } else {
+                cfg.server_ip_port.clone()
+            };
+            (
+                cfg.vpn.enabled,
+                cfg.vpn.helper.clone(),
+                cfg.vpn.conf_path.clone(),
+                cfg.vpn.client_conf.clone(),
+                base,
+            )
+        };
+        if vpn_enabled {
+            if !vpn::has_credentials(&vpn_conf) {
+                match startup_token.as_deref() {
+                    Some(token) => provision_vpn(&vpn_conf, &server_url, token).await,
+                    None => log_error!("[vpn] vpn.conf 账号为空且未拿到 token，等待 token 后获取"),
+                }
+            } else {
+                log_info!("[vpn] vpn.conf 已有账号，跳过 /v1/getSn");
+            }
+
+            if vpn::has_credentials(&vpn_conf) {
+                log_info!(
+                    "[vpn] 开关已启用，helper={} conf={}，后台开始拨号",
+                    vpn_helper,
+                    vpn_conf
+                );
+                vpn::start_background(
+                    vpn_helper.clone(),
+                    vpn_conf.clone(),
+                    vpn_client_conf.clone(),
+                );
+            } else {
+                log_error!("[vpn] vpn.conf 没有可用账号，等待 token 后获取再拨号");
+            }
+
+            // 后台守护：账号为空或 helper 报告认证失败时，用当前 token 调 /v1/getSn 刷新配置。
+            // 60s 冷却避免认证失败时反复请求服务器。
+            let mut token = startup_token.clone();
+            let helper = vpn_helper.clone();
+            let conf = vpn_conf.clone();
+            let client_conf = vpn_client_conf.clone();
+            let base = server_url.clone();
+            tokio::spawn(async move {
+                let mut last_try: Option<Instant> = None;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if let Some(t) = agent_local_svc::data_hub::get_cached_token() {
+                        token = Some(t);
+                    }
+                    if last_try
+                        .map(|t| t.elapsed() < Duration::from_secs(60))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(tok) = token.as_deref() else {
+                        continue;
+                    };
+                    let requested = vpn::take_provision_request();
+                    if !requested && vpn::has_credentials(&conf) {
+                        continue;
+                    }
+                    log_info!(
+                        "[vpn] 调用 /v1/getSn 获取账号（{}）",
+                        if requested { "拨号认证失败" } else { "账号为空" }
+                    );
+                    last_try = Some(Instant::now());
+                    provision_vpn(&conf, &base, tok).await;
+                    if vpn::has_credentials(&conf) && !vpn::is_running() {
+                        log_info!("[vpn] 账号就绪，开始拨号");
+                        vpn::start_background(helper.clone(), conf.clone(), client_conf.clone());
+                    }
+                }
+            });
+        } else {
+            log_info!("[vpn] 开关未启用，跳过 VPN 拨号");
+        }
+    }
 
     // 从 DB 恢复策略到内存（仅 SQLite 开关开启时生效）。
     // 具体加载统一由 task::policy_store 在后端就绪后执行（DB 单一来源）。

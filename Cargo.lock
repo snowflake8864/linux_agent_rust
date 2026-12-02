@@ -3603,8 +3603,12 @@ version = "0.10.6"
 dependencies = [
  "log 0.4.29",
  "logging",
+ "net_client",
  "serde",
+ "serde_json",
+ "tokio",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]

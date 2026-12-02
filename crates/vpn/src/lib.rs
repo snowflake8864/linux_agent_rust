@@ -33,6 +33,18 @@ pub const RESTART_BACKOFF: Duration = Duration::from_secs(10);
 static VPN_RUNNING: AtomicBool = AtomicBool::new(false);
 static VPN_STOP: AtomicBool = AtomicBool::new(false);
 static VPN_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+/// helper 报告认证失败（退出码 4/5）时置位，由 agent 后台守护消费后重新获取账号
+static PROVISION_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 请求 agent 重新调用 /v1/getSn 刷新账号（helper 认证失败时调用）。
+pub fn request_provision() {
+    PROVISION_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 取出并清除重新获取账号的请求（幂等：同一时刻只消费一次）。
+pub fn take_provision_request() -> bool {
+    PROVISION_REQUESTED.swap(false, Ordering::SeqCst)
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct VpnConf {
@@ -42,6 +54,9 @@ pub struct VpnConf {
     pub auth: AuthSection,
     pub log: LogSection,
     pub sdk: SdkSection,
+    /// 可选：解析 [vpn]/[copsign] 中域名所用的 DNS（不用于管理服务器地址）
+    #[serde(default)]
+    pub dns: DnsSection,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -66,6 +81,13 @@ pub struct CoopSignSection {
     pub local_ws_port: u16,
     pub sign_cert_path: String,
     pub uuid: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct DnsSection {
+    /// DNS 服务器地址列表（IP），为空时走系统解析
+    #[serde(default)]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -167,6 +189,13 @@ fn supervise_loop(helper: String, conf_path: String, client_conf: String) {
                                 let _ = c.wait();
                             }
                             log_error!("[vpn] 拨号子进程退出（隧道中断）: status={}", status);
+                            // 退出码 4 = 协同签名登录失败，5 = VPN 建立失败：
+                            // 账号/SN 无效或过期时请求 agent 重新调 /v1/getSn，
+                            // 下一轮重启会读新配置。
+                            if matches!(status.code(), Some(4) | Some(5)) {
+                                log_error!("[vpn] 拨号认证失败（账号/SN 可能无效），请求重新获取账号");
+                                request_provision();
+                            }
                             break;
                         }
                         Some(Ok(None)) => {} // 仍在运行
@@ -224,9 +253,407 @@ pub fn stop() {
     log_info!("[vpn] 已停止");
 }
 
+
+// ===== 首次部署从服务器拉取 VPN 账号 =====
+
+/// 服务器下发 VPN 账号/协同签名地址的接口路径
+pub const GET_SN_PATH: &str = "/v1/getSn";
+
+/// /v1/getSn 的比对结果（不含密码，避免进日志）
+#[derive(Debug, Clone)]
+pub struct ProvisionResult {
+    pub changed: bool,
+    pub username: String,
+    pub addr: String,
+}
+
+/// 把 "host:port" 拆成主机与端口；host 可以是 IP 也可以是域名。
+/// 兼容 "[IPv6]:port" 与不带端口两种情况。
+fn split_addr(addr: &str) -> (String, Option<u16>) {
+    let s = addr.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
+        }
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if !host.is_empty() {
+            if let Ok(p) = port.parse::<u16>() {
+                return (host.to_string(), Some(p));
+            }
+        }
+    }
+    (s.to_string(), None)
+}
+
+/// 调用管理服务器 /v1/getSn 获取账号，并与 vpn.conf 比对；有差异才写回。
+/// addr 支持 IP 或域名：host 写入 [vpn] 与 [copsign] 的 serv_ip，
+/// port 写入 [copsign].serv_port（[vpn].serv_port 是网关端口，保持配置值）。
+pub async fn provision(
+    conf_path: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<ProvisionResult, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("管理服务器地址为空，无法调用 /v1/getSn".to_string());
+    }
+    let url = format!("{}{}", base, GET_SN_PATH);
+    log_info!(
+        "[vpn] 调用 {}（POST，Authorization token 长度 {}）",
+        url,
+        token.len()
+    );
+    let client = net_client::core::NetClient::shared(Some(base.to_string()));
+    let body = client
+        .post_data_async_with_retry(&url, "", Duration::from_secs(10), Some(token), 2)
+        .await
+        .map_err(|e| format!("调用 {} 失败: {}", url, e))?;
+
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "/v1/getSn 响应解析失败: {} (len={})",
+            e,
+            body.len()
+        )
+    })?;
+    let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+    if code != "000000" {
+        return Err(format!(
+            "/v1/getSn code={} msg={}",
+            code,
+            v.get("msg").and_then(|m| m.as_str()).unwrap_or("")
+        ));
+    }
+    let data = v
+        .get("data")
+        .ok_or_else(|| "/v1/getSn 响应缺少 data".to_string())?;
+    let key = data
+        .get("key")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let password = data
+        .get("password")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let addr = data
+        .get("addr")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if key.is_empty() || password.is_empty() {
+        return Err("/v1/getSn 返回的 key/password 为空".to_string());
+    }
+    log_info!(
+        "[vpn] /v1/getSn 返回: code={} msg={} addr={} key={} password={}",
+        code,
+        v.get("msg").and_then(|m| m.as_str()).unwrap_or(""),
+        if addr.is_empty() { "<空>" } else { &addr },
+        key,
+        if password.is_empty() { "<空>" } else { "***" }
+    );
+
+    let (host, port) = split_addr(&addr);
+    let changed = if host.is_empty() {
+        apply_provision(conf_path, &key, &password, None, None)?
+    } else {
+        apply_provision(conf_path, &key, &password, Some(&host), port)?
+    };
+
+    Ok(ProvisionResult {
+        changed,
+        username: key,
+        addr,
+    })
+}
+
+/// 首次部署的模板可能把账号留成 'password = '（不是合法 TOML），
+/// 解析前把受管字段的空值补成空字符串/0，否则整份配置都无法解析。
+fn normalize_empty_managed_values(text: &str) -> String {
+    let managed = ["username", "password", "serv_ip", "serv_port"];
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some(i) = line.find('=') {
+            let (key_part, value_part) = line.split_at(i);
+            let key = key_part.trim();
+            if managed.contains(&key) && value_part[1..].trim().is_empty() {
+                out.push_str(key_part);
+                out.push('=');
+                out.push_str(if key == "serv_port" { " 0" } else { " \"\"" });
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// 逐项比对并只改有差异的字段，保留原文件其余内容与格式。
+fn apply_provision(
+    conf_path: &str,
+    key: &str,
+    password: &str,
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Result<bool, String> {
+    use toml_edit::{value, DocumentMut};
+
+    let raw =
+        fs::read_to_string(conf_path).map_err(|e| format!("读取 {} 失败: {}", conf_path, e))?;
+    let text = normalize_empty_managed_values(&raw);
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| format!("解析 {} 失败: {}", conf_path, e))?;
+
+    let mut changed: Vec<&str> = Vec::new();
+
+    let get_str = |doc: &DocumentMut, sec: &str, key: &str| -> Option<String> {
+        doc.get(sec)
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+
+    if get_str(&doc, "auth", "username").as_deref() != Some(key) {
+        doc["auth"]["username"] = value(key);
+        changed.push("auth.username");
+    }
+    if get_str(&doc, "auth", "password").as_deref() != Some(password) {
+        doc["auth"]["password"] = value(password);
+        changed.push("auth.password");
+    }
+    if let Some(h) = host {
+        if get_str(&doc, "copsign", "serv_ip").as_deref() != Some(h) {
+            doc["copsign"]["serv_ip"] = value(h);
+            changed.push("copsign.serv_ip");
+        }
+        // 同一下发地址也同步到 VPN 网关的 serv_ip（端口仍用配置里的 8444/8443）
+        if get_str(&doc, "vpn", "serv_ip").as_deref() != Some(h) {
+            doc["vpn"]["serv_ip"] = value(h);
+            changed.push("vpn.serv_ip");
+        }
+    }
+    if let Some(p) = port {
+        let want = p as i64;
+        let cur = doc
+            .get("copsign")
+            .and_then(|t| t.get("serv_port"))
+            .and_then(|v| v.as_integer());
+        if cur != Some(want) {
+            doc["copsign"]["serv_port"] = value(want);
+            changed.push("copsign.serv_port");
+        }
+    }
+
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    write_atomic(conf_path, &doc.to_string())?;
+    log_info!("[vpn] vpn.conf 已更新: {}", changed.join(", "));
+    Ok(true)
+}
+
+fn write_atomic(path: &str, content: &str) -> Result<(), String> {
+    let tmp = format!("{}.tmp", path);
+    fs::write(&tmp, content).map_err(|e| format!("写入 {} 失败: {}", tmp, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换 {} 失败: {}", path, e)
+    })
+}
+
+/// vpn.conf 里是否已有可用的账号（首次部署可能为空）。
+pub fn has_credentials(conf_path: &str) -> bool {
+    match load_conf(conf_path) {
+        Ok(c) => !c.auth.username.trim().is_empty() && !c.auth.password.is_empty(),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provision_posts_get_sn_with_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 避免本机代理把 127.0.0.1 的请求转走（NetClient 会读取 HTTP_PROXY）
+        std::env::remove_var("HTTP_PROXY");
+        std::env::remove_var("http_proxy");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&req).to_string());
+
+            let body = r#"{"code":"000000","data":{"addr":"10.1.2.3:8086","key":"SN123","password":"pw"},"msg":"OK"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+
+        let dir = std::env::temp_dir().join(format!("vpn-getsn-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vpn.conf");
+        std::fs::write(
+            &path,
+            r#"[copsign]
+serv_ip = "0.0.0.0"
+serv_port = 1
+
+[auth]
+username = ""
+password = ""
+"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let base = format!("http://{}", addr);
+        let r = rt
+            .block_on(provision(path.to_str().unwrap(), &base, "token-abc"))
+            .unwrap();
+        assert!(r.changed);
+        assert_eq!(r.username, "SN123");
+        assert_eq!(r.addr, "10.1.2.3:8086");
+
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        println!("---- /v1/getSn 请求 ----\n{}\n------------------------", req);
+        assert!(req.starts_with("POST /v1/getSn"));
+        assert!(req.to_ascii_lowercase().contains("authorization: token-abc"));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["auth"]["username"].as_str(), Some("SN123"));
+        assert_eq!(v["copsign"]["serv_ip"].as_str(), Some("10.1.2.3"));
+        assert_eq!(v["copsign"]["serv_port"].as_integer(), Some(8086));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_provision_accepts_empty_unquoted_values() {
+        let dir = std::env::temp_dir().join(format!("vpn-conf-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vpn.conf");
+        std::fs::write(
+            &path,
+            "[copsign]\nserv_ip = \"0.0.0.0\"\nserv_port = 1\n\n[auth]\nusername = \npassword = \n",
+        )
+        .unwrap();
+
+        let p = path.to_str().unwrap();
+        assert!(apply_provision(p, "SN1", "pw1", Some("1.2.3.4"), Some(8086)).unwrap());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["auth"]["username"].as_str(), Some("SN1"));
+        assert_eq!(v["auth"]["password"].as_str(), Some("pw1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_provision_updates_only_different_fields() {
+        let dir = std::env::temp_dir().join(format!("vpn-conf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vpn.conf");
+        std::fs::write(
+            &path,
+            r#"[vpn]
+serv_ip = "1.1.1.1"
+serv_port = 8444
+
+[copsign]
+serv_ip = "2.2.2.2"
+serv_port = 8086
+
+[auth]
+username = "old"
+password = "oldp"
+
+[log]
+filename = "/tmp/x"
+level = 5
+
+[sdk]
+timeout = 10
+ipv6 = 0
+cert_save_path = "/tmp/"
+"#,
+        )
+        .unwrap();
+
+        let p = path.to_str().unwrap();
+        assert!(apply_provision(p, "new", "newp", Some("3.3.3.3"), Some(9090)).unwrap());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["auth"]["username"].as_str(), Some("new"));
+        assert_eq!(v["auth"]["password"].as_str(), Some("newp"));
+        assert_eq!(v["copsign"]["serv_ip"].as_str(), Some("3.3.3.3"));
+        assert_eq!(v["copsign"]["serv_port"].as_integer(), Some(9090));
+        // addr 的 host 同时同步到 [vpn].serv_ip；网关端口保持 8444
+        assert_eq!(v["vpn"]["serv_ip"].as_str(), Some("3.3.3.3"));
+        assert_eq!(v["vpn"]["serv_port"].as_integer(), Some(8444));
+
+        // 同样内容再跑一次不应再写文件
+        assert!(!apply_provision(p, "new", "newp", Some("3.3.3.3"), Some(9090)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_addr_accepts_ip_domain_and_ipv6() {
+        assert_eq!(
+            split_addr("36.110.222.245:8443"),
+            ("36.110.222.245".to_string(), Some(8443))
+        );
+        assert_eq!(
+            split_addr("www.casys.xxqj05.cn:8086"),
+            ("www.casys.xxqj05.cn".to_string(), Some(8086))
+        );
+        assert_eq!(
+            split_addr("cagw.xxqj05.cn"),
+            ("cagw.xxqj05.cn".to_string(), None)
+        );
+        assert_eq!(split_addr("[::1]:8443"), ("::1".to_string(), Some(8443)));
+    }
 
     #[test]
     fn resolve_relative_to_full_path() {
