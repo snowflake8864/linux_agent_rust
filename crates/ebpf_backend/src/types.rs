@@ -2,7 +2,7 @@
 
 // --- 文件管控 ---
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DirKey {
     pub dev: u64,
     pub inode: u64,
@@ -390,6 +390,60 @@ unsafe impl aya::Pod for FileEvent {}
 pub const FILE_EVENT_SIZE: usize = 832;
 
 const _: () = assert!(std::mem::size_of::<FileEvent>() == FILE_EVENT_SIZE);
+
+/// 祖先目录的聚合守卫（与 file_agent.bpf.c 的 struct ancestor_guard 布局一致）。
+/// 覆盖同一祖先的多条目录策略合并到这里；严格语义：必须对覆盖该祖先的
+/// 所有“要求阻断 rename”的策略都受信任，进程才被放行。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AncestorGuard {
+    pub block_always: u8,   // rename+deny+mode=protect
+    pub block_inherit: u8,  // rename+deny+mode=follow-global
+    pub mon_always: u8,     // rename 只告警（mode=monitor 或 action=allow）
+    pub flags: u8,          // AG_UNTRUST_*
+    pub pad: u32,
+    pub trust_always: u64,  // block_always 类别需要的 TPNC 位集合
+    pub trust_inherit: u64, // block_inherit 类别需要的 TPNC 位集合
+}
+
+unsafe impl aya::Pod for AncestorGuard {}
+
+pub const AG_UNTRUST_ALWAYS: u8 = 0x01;
+pub const AG_UNTRUST_INHERIT: u8 = 0x02;
+
+impl AncestorGuard {
+    /// 合并一条目录策略；mode: 0=跟随全局, 1=monitor, 2=protect。
+    pub fn merge(&mut self, policy: &DirPolicy) {
+        if policy.ops_mask & OP_RENAME == 0 {
+            return;
+        }
+        let deny = policy.action != 0;
+        let bit = if (1..=64).contains(&policy.trust_rule) {
+            1u64 << (policy.trust_rule - 1)
+        } else {
+            0
+        };
+        match (deny, policy.mode) {
+            (true, 2) => {
+                self.block_always = 1;
+                if bit == 0 {
+                    self.flags |= AG_UNTRUST_ALWAYS;
+                } else {
+                    self.trust_always |= bit;
+                }
+            }
+            (true, 0) => {
+                self.block_inherit = 1;
+                if bit == 0 {
+                    self.flags |= AG_UNTRUST_INHERIT;
+                } else {
+                    self.trust_inherit |= bit;
+                }
+            }
+            _ => self.mon_always = 1,
+        }
+    }
+}
 
 // OP_* bitmask constants (file_agent.bpf.c)
 pub const OP_READ: u8 = 1;
