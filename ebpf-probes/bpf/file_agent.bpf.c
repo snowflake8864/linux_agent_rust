@@ -79,6 +79,33 @@ struct {
     __type(value, struct dir_policy);
 } dir_policies SEC(".maps");
 
+// 祖先目录的聚合守卫：覆盖该祖先的所有目录策略合并后的结果。
+// 严格语义：只有对每条“要求阻断 rename”的覆盖策略都受信任，进程才被放行。
+// block_inherit 表示该策略 mode=0（跟随全局模式），运行时再结合 global_modes 求值。
+#define AG_UNTRUST_ALWAYS  0x01
+#define AG_UNTRUST_INHERIT 0x02
+struct ancestor_guard {
+    __u8 block_always;    // 存在 rename+deny+mode=protect 的覆盖策略
+    __u8 block_inherit;   // 存在 rename+deny+mode=follow-global 的覆盖策略
+    __u8 mon_always;      // 存在 rename 只告警的覆盖策略（mode=monitor 或 action=allow）
+    __u8 flags;           // AG_UNTRUST_*：对应类别存在 trust_rule=0（不可豁免）
+    __u32 pad;
+    __u64 trust_always;   // block_always 类别需要的 TPNC 位集合
+    __u64 trust_inherit;  // block_inherit 类别需要的 TPNC 位集合
+};
+
+// 防篡改目录策略路径的祖先目录 inode → 聚合守卫。
+// 由用户态下发时按路径向上 stat 播种；仅 rename 目标为目录时查，
+// 避免 mv 祖先目录把整棵受保护子树带走而漏判。
+// 注意不能直接复用 dir_policies：那张表在 file_open/create/unlink 里按父目录查，
+// 把祖先塞进去会连累这些目录下的普通文件操作。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct dir_key);
+    __type(value, struct ancestor_guard);
+} dir_policy_ancestors SEC(".maps");
+
 // 全局信任目录（TDir_rule/type=0）：key 为目录 (dev,inode)，
 // value=1 表示信任整个子树，value=0 只信任直接位于该目录的对象。
 // 命中时优先于防篡改/勒索/自保规则直接放行（不告警、不拦截）。
@@ -185,6 +212,17 @@ struct {
     __type(key, struct dir_key);
     __type(value, __u32);
 } extort_dirs SEC(".maps");
+
+// 目录型规则路径的祖先目录 inode → 覆盖该祖先的规则位图（1u32 << 规则位号）。
+// 由用户态下发策略时按路径向上 stat 播种，仅 rename 目标为目录时查，
+// 避免 mv 祖先目录把受保护子树整体带走而漏判。
+// 严格语义：进程必须对位图中的每条规则都受信任，才允许移动该祖先。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct dir_key);
+    __type(value, __u32);
+} extort_dir_ancestors SEC(".maps");
 
 // [0]=启用(EXTORTION_SWITCH), [1]=拦截模式(EXTORTION_PROTECT)
 struct {
@@ -636,11 +674,8 @@ static __always_inline int extort_protect_mode(void) {
     return v && *v;
 }
 
-// 当前进程可执行文件是否在勒索信任进程表中，且允许 rule_idx 这个后缀规则。
-static __always_inline int is_extort_trusted(__u32 rule_idx) {
-    if (rule_idx >= MAX_EXTORT_RULES) return 0;
-    // 信任目录下的进程：对所有勒索规则都视为信任进程。
-    if (is_current_exe_trusted()) return 1;
+// 当前进程 exe 在 extort_trusted 中的规则位图；不在表中返回 NULL。
+static __always_inline __u32 *extort_proc_mask(void) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     if (!task) return 0;
     struct file *exe = BPF_CORE_READ(task, mm, exe_file);
@@ -653,17 +688,29 @@ static __always_inline int is_extort_trusted(__u32 rule_idx) {
     key.dev = (__u32)kernel_dev_to_user(kdev);
     key.inode = BPF_CORE_READ(inode, i_ino);
 
-    __u32 *mask = bpf_map_lookup_elem(&extort_trusted, &key);
+    return bpf_map_lookup_elem(&extort_trusted, &key);
+}
+
+// 当前进程可执行文件是否在勒索信任进程表中，且允许 rule_idx 这个后缀规则。
+static __always_inline int is_extort_trusted(__u32 rule_idx) {
+    if (rule_idx >= MAX_EXTORT_RULES) return 0;
+    // 信任目录下的进程：对所有勒索规则都视为信任进程。
+    if (is_current_exe_trusted()) return 1;
+    __u32 *mask = extort_proc_mask();
     if (!mask) return 0;
     return (*mask & (1u << rule_idx)) != 0;
 }
 
-// 防篡改信任进程：当前 exe 的 TPNC 位图是否包含该策略的 trust_rule。
-static __always_inline int is_tamper_trusted(const struct dir_policy *policy) {
-    if (!policy) return 0;
-    // 信任目录下的进程：对任何防篡改策略都视为信任进程（优先于 TPNC 位图）。
+// 祖先目录覆盖位图的严格信任判断：必须对覆盖该祖先的所有规则都受信任。
+static __always_inline int extort_covering_trusted(__u32 covering) {
     if (is_current_exe_trusted()) return 1;
-    if (policy->trust_rule == 0 || policy->trust_rule > 64) return 0;
+    __u32 *mask = extort_proc_mask();
+    if (!mask) return 0;
+    return (covering & ~(*mask)) == 0;
+}
+
+// 当前进程 exe 在 tamper_trusted 中的 TPNC 位图；不在表中返回 NULL。
+static __always_inline __u64 *tamper_proc_mask(void) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     if (!task) return 0;
     struct file *exe = BPF_CORE_READ(task, mm, exe_file);
@@ -676,7 +723,16 @@ static __always_inline int is_tamper_trusted(const struct dir_policy *policy) {
     key.dev = (__u32)kernel_dev_to_user(kdev);
     key.inode = BPF_CORE_READ(inode, i_ino);
 
-    __u64 *mask = bpf_map_lookup_elem(&tamper_trusted, &key);
+    return bpf_map_lookup_elem(&tamper_trusted, &key);
+}
+
+// 防篡改信任进程：当前 exe 的 TPNC 位图是否包含该策略的 trust_rule。
+static __always_inline int is_tamper_trusted(const struct dir_policy *policy) {
+    if (!policy) return 0;
+    // 信任目录下的进程：对任何防篡改策略都视为信任进程（优先于 TPNC 位图）。
+    if (is_current_exe_trusted()) return 1;
+    if (policy->trust_rule == 0 || policy->trust_rule > 64) return 0;
+    __u64 *mask = tamper_proc_mask();
     if (!mask) return 0;
     return (*mask & (1ULL << (policy->trust_rule - 1))) != 0;
 }
@@ -775,6 +831,28 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         tk.inode = BPF_CORE_READ(inode, i_ino);
         __u32 *v = bpf_map_lookup_elem(&extort_dirs, &tk);
         if (v) { idx = *v; matched = 1; }
+    }
+    if (!matched && inode && op_type == OP_RENAME) {
+        // 移动目录：若该目录是若干目录型规则的祖先（子树里含受保护内容），
+        // 整棵子树会被一起带走。value 是覆盖该祖先的规则位图；
+        // 严格模式：必须对所有覆盖规则都受信任才放行。
+        umode_t dmode = BPF_CORE_READ(inode, i_mode);
+        if ((dmode & S_IFMT) == S_IFDIR) {
+            struct dir_key ak;
+            dev_t adev = BPF_CORE_READ(inode, i_sb, s_dev);
+            ak.dev = kernel_dev_to_user(adev);
+            ak.inode = BPF_CORE_READ(inode, i_ino);
+            __u32 *av = bpf_map_lookup_elem(&extort_dir_ancestors, &ak);
+            if (av) {
+                if (extort_covering_trusted(*av)) return 0;
+                fill_full_path(scratch, file);
+                const char *apath = scratch->meta.has_full ? scratch->full : 0;
+                __u8 eprotect = extort_protect_mode();
+                send_monitor_event(scratch, EVENT_EXTORT, apath ? apath : filename,
+                                   eprotect ? 1 : 0, op_type, parent_dev, parent_ino);
+                return deny_ret(eprotect);
+            }
+        }
     }
 
     if (!matched) return 0;
@@ -1159,6 +1237,51 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
     int old_is_dir = 0;
     if (old_target) {
         old_is_dir = ((BPF_CORE_READ(old_target, i_mode) & S_IFMT) == S_IFDIR);
+    }
+    // 祖先目录：被移动目录若是若干受保护目录的祖先，整棵子树会被带走。
+    // 聚合守卫覆盖该祖先的所有策略；严格语义：必须对所有要求阻断的覆盖策略
+    // 都受信任才放行，monitor 策略不能把 protect 策略降级。
+    if (old_target && old_is_dir && !is_current_exe_trusted()) {
+        struct dir_key ak;
+        dev_t akdev = BPF_CORE_READ(old_target, i_sb, s_dev);
+        ak.dev = kernel_dev_to_user(akdev);
+        ak.inode = BPF_CORE_READ(old_target, i_ino);
+        struct ancestor_guard *ag = bpf_map_lookup_elem(&dir_policy_ancestors, &ak);
+        if (ag) {
+            __u8 gmode = resolve_mode(0, FEATURE_FILE);
+            int block_inherit = ag->block_inherit && gmode == MODE_PROTECT;
+            int blocking = ag->block_always || block_inherit;
+            int trusted = 0;
+            if (blocking) {
+                int untrustable = 0;
+                __u64 need = 0;
+                if (ag->block_always) {
+                    need |= ag->trust_always;
+                    untrustable |= (ag->flags & AG_UNTRUST_ALWAYS) != 0;
+                }
+                if (block_inherit) {
+                    need |= ag->trust_inherit;
+                    untrustable |= (ag->flags & AG_UNTRUST_INHERIT) != 0;
+                }
+                if (!untrustable) {
+                    __u64 *pm = tamper_proc_mask();
+                    trusted = pm && ((need & ~(*pm)) == 0);
+                }
+            }
+            if (blocking && !trusted) {
+                __builtin_memset(filename, 0, 64);
+                bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(old_dentry, d_name.name));
+                send_monitor_event(scratch, EVENT_FILE, filename, 1, OP_RENAME,
+                                   old_pdev, old_pino);
+                return deny_ret(1);
+            }
+            if (!blocking && (ag->mon_always || ag->block_inherit)) {
+                __builtin_memset(filename, 0, 64);
+                bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(old_dentry, d_name.name));
+                send_monitor_event(scratch, EVENT_FILE, filename, 0, OP_RENAME,
+                                   old_pdev, old_pino);
+            }
+        }
     }
     if (old_target) {
         struct dir_key fk;
