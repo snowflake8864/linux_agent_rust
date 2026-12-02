@@ -1,0 +1,425 @@
+eBPF 模式防勒索实现说明（含性能与边界）
+========================================
+
+版本：feat/policy-db-single-source（工作区改动，未提交）
+测试环境：Linux 7.3.0-11-generic，x86_64，file_agent.bpf.o（clang 22 / bpf target）
+
+一、功能范围
+------------
+1. 勒索防护由两个开关控制：
+   - extort_switches[0] = EXTORTION_SWITCH，总开关；
+   - extort_switches[1] = EXTORTION_PROTECT，1=protect（阻断 -EPERM），0=monitor（只告警）。
+2. 支持三类勒索规则，位号共享一张 32 位信任位图（MAX_EXTORT_RULES = 32）：
+   - 后缀规则：rule type=1 + action=3 + pattern key 以 '.' 开头（如 .docx / .txt）；
+   - 目录规则：rule type=1 + action=0 + pattern key 为绝对目录路径；
+   - 具体文件规则：rule type=1 + action=3 + pattern key 为绝对文件路径。
+3. 覆盖的操作：open（读/写/截断）、create、unlink、rename、rmdir、mkdir（仅目录规则）。
+4. 命中后统一走 ringbuf 上报 EVENT_EXTORT，再按 protect 模式返回 -EPERM 或 0。
+
+
+二、内核数据结构（ebpf-probes/bpf/file_agent.bpf.c）
+----------------------------------------------------
+| 名字                  | 类型 | 上限 | key                          | value            | 用途 |
+|-----------------------|------|------|------------------------------|------------------|------|
+| extort_switches       | ARRAY | 2   | u32                          | u8               | [0]总开关 [1]protect |
+| extort_suffixes       | HASH | 64   | char[16]（去掉点的后缀，右补0）| u32 规则位号      | 全局后缀表，一次 hash 查 |
+| extort_dirs           | HASH | 1024 | dir_key{dev,inode}           | u32 规则位号      | 目录型规则（含用户态展开的子目录） |
+| extort_dir_marks      | HASH | 8192 | dir_key{dev,inode}           | u32 规则位号      | 新增：目录“含受保护文件”标记 |
+| extort_file_names     | HASH | 2048 | file_name_key{dir_dev,dir_ino,name[256]} | u32 规则位号 | 新增：具体文件规则 |
+| extort_file_rule_count| ARRAY | 1   | u32                          | u32              | 新增：具体文件规则条数，0 时跳过名字查表 |
+| extort_trusted        | HASH | 4096 | extort_proc_key{dev(u32),inode(u64)} | u32 位图 | TPNC 信任进程 |
+
+说明：
+- dir_key 的 dev 用 kernel_dev_to_user() 转换，与用户态 st_dev 对齐；
+- extort_dir_marks 的 key 是目录 inode，不是路径，目录改名/移动后标记仍然有效；
+- extort_file_names 用“父目录 inode + 文件名”，因此删除后同名重建、inode 变化也能命中；
+- 所有 map 是普通 HASH（非 per-CPU），并发写入靠内核 map 自旋锁，单条写入在百纳秒级。
+
+
+三、钩子与调用链
+----------------
+| 钩子 | 位置 | 勒索相关行为 |
+|------|------|--------------|
+| lsm.s/file_open | :930 | 自保检查 → extort_check(OP_READ/WRITE/MODIFY) → 防篡改 |
+| lsm.s/inode_create | :1049 | protect 模式下提前 extort_check(OP_CREATE)，避免留下 0 字节文件 |
+| lsm.s/inode_unlink | :1149 | extort_check(OP_DELETE) |
+| lsm.s/inode_rename | :1227 | 防篡改 rename（不含勒索） |
+| lsm.s/extort_inode_rename | :1420 | 独立程序：对 old_dentry / new_dentry 各做一次 extort_check(OP_RENAME)，并做目录标记传播 |
+| lsm/inode_mkdir | :1356 | 只查 extort_dirs（父目录命中则告警/阻断），不支持 sleepable，事件用 nocwd 版本 |
+| lsm.s/inode_rmdir | :1453 | extort_check(OP_DELETE) + 自保；目录标记不参与 rmdir 判定 |
+
+为什么目录 rename 单独一个程序：主 rename 程序叠加防篡改检查后 verifier 指令数容易超限，
+拆开可以只挂轻量逻辑，也便于单独控制。
+
+
+四、匹配流程 extort_check_impl（:805）
+--------------------------------------
+输入：scratch（每 CPU 的 path_buffer）、dentry、file、op_type、父目录 dev/ino。
+按顺序：
+
+1) is_trusted_path(dentry) → 信任目录直接放行（不告警、不打标）。
+2) extort_enabled() == 0 → 放行。
+3) 取 dentry->d_inode：
+   a. inode 存在且不是目录：extort_suffix_match(文件名) 命中则 matched=1；
+      打标条件：op_type ∈ {CREATE, DELETE, RENAME}，或 file_open 时 file->f_mode 带
+      FMODE_CREATED（monitor 模式下新建文件走 file_open）；其余情况（含读热路径）不打标。
+   b. inode 为空（negative dentry）且 op_type ∈ {CREATE, RENAME}：
+      按目标文件名做后缀匹配，命中则打标。RENAME 也纳入是为了堵住
+      `mv x.dat x.txt` 这种改目标名的绕过。
+4) 未命中时查 extort_dirs：先按父目录 (parent_dev,parent_ino)，再按目标 inode 自身。
+5) 未命中且 parent_ino != 0 时查 extort_file_names：
+   受 extort_file_rule_count 门控，为 0 直接跳过（避免每次文件操作都做 272 字节 key 的 hash）。
+6) 未命中、inode 存在且 op_type == OP_RENAME：若目标是目录，查 extort_dir_marks，
+   命中即视为“移动了含受保护文件的目录”。
+7) 命中后：is_extort_trusted(idx) → 信任进程放行；
+   否则 fill_full_path() 补全路径，send_monitor_event(EVENT_EXTORT, blocked=protect)，返回 -EPERM 或 0。
+
+匹配优先级：后缀 > 目录规则 > 具体文件 > 目录标记；任一命中即停。
+
+
+五、打标过程详解（何时触发、打什么、先后顺序）
+--------------------------------------------
+5.1 打标函数 extort_mark_chain（file_agent.bpf.c:746）
+    入参：dentry（被操作的那个文件或目录项）、idx（命中的规则位号）
+    过程：
+      1) cur = dentry->d_parent（从“文件所在目录”开始，文件本身不是目录，不标记自己）；
+      2) 最多循环 EXTORT_MARK_DEPTH = 16 次：
+         a. cur 为空 / cur->d_inode 为空 → 结束；
+         b. 取 key = (kernel_dev_to_user(inode->i_sb->s_dev), inode->i_ino)，
+            即目录 inode，不含路径，目录改名/移动后 key 不变；
+         c. 先查 extort_dir_marks：已存在且值等于 idx → 直接结束（早停，见 5.6）；
+         d. 否则 bpf_map_update_elem(extort_dir_marks, key, idx, BPF_ANY) 覆盖写入；
+         e. cur = cur->d_parent；若父节点等于自身（已到根）→ 结束。
+    返回值恒为 0，失败（map 满、probe 读失败）静默跳过，不影响业务。
+    伪代码：
+      cur = dentry->d_parent;
+      for (i = 0; i < 16; i++) {
+          if (!cur || !cur->d_inode) break;
+          k = (dev(cur->d_inode), ino(cur->d_inode));
+          if (lookup(extort_dir_marks, k) == idx) break;   // 早停
+          update(extort_dir_marks, k, idx);
+          if (cur->d_parent == cur) break;                 // 到根
+          cur = cur->d_parent;
+      }
+
+5.2 触发点清单（“什么时候打标”）
+    打标只发生在 extort_check_impl 的“后缀命中”分支里（:824-840），
+    并且还要满足下面的额外条件之一，所以下面按钩子逐条列出：
+
+    | 钩子 / 场景                          | op_type   | 传入的 dentry      | 是否打标 | 打标对象 |
+    |--------------------------------------|-----------|--------------------|----------|----------|
+    | file_open 读 .txt                    | OP_READ   | 文件（有 inode）   | 否       | - |
+    | file_open 写/截断已存在的 .txt        | OP_WRITE/MODIFY | 文件        | 否       | - |
+    | file_open 创建 .txt（monitor 模式）  | OP_WRITE  | 文件（新建，FMODE_CREATED） | 是 | 新文件父目录及祖先 |
+    | inode_create 创建 .txt（protect 模式）| OP_CREATE | negative（尚无 inode） | 是 | 新文件父目录及祖先 |
+    | inode_unlink 删除 .txt               | OP_DELETE | 文件（有 inode）   | 是       | 文件父目录及祖先 |
+    | extort_inode_rename 源名是 .txt      | OP_RENAME | old_dentry（有 inode） | 是  | 源文件父目录及祖先 |
+    | extort_inode_rename 目标是 .txt（目标不存在，negative） | OP_RENAME | new_dentry | 是 | 目标父目录及祖先 |
+    | extort_inode_rename 目标是 .txt（目标已存在，被覆盖）   | OP_RENAME | new_dentry（有 inode） | 是 | 目标父目录及祖先 |
+    | inode_mkdir                          | -         | 目录               | 否       | - |
+    | inode_rmdir（目录）                  | OP_DELETE | 目录（有 inode）   | 否       | - |
+    | 目录 rename（被移动的目录本身）      | OP_RENAME | 目录（有 inode）   | 否（只查标记） | - |
+
+    说明：
+    - protect 模式下创建 .txt 会被 inode_create 提前拦截，文件不会落盘，但仍会打标；
+    - monitor 模式下 inode_create 不介入，新建文件走 file_open，这里用 file->f_mode
+      的 FMODE_CREATED 位识别“这次 open 创建的文件”，因此也能打标（:824-840）；
+    - 目录 rename 只读标记、不打标，避免把“目录管理”当成受保护内容活动。
+
+5.3 打标必须同时满足的四个条件
+    1) is_trusted_path(dentry) 为假（信任目录直接放行，不打标）；
+    2) extort_switches[0] = 1（勒索总开关打开）；
+    3) 该 dentry 的文件名后缀命中 extort_suffixes（目录规则、具体文件规则命中都不打标）；
+    4) op_type 属于 CREATE/DELETE/RENAME，或 file_open 且 FMODE_CREATED。
+    四个条件不满足就完全跳过，不产生任何 map 写。
+
+5.4 打标与拦截的先后顺序（重要）
+    extort_check_impl 的顺序是：匹配 → 打标 → 信任进程判断 → 上报 → deny_ret(protect)。
+    因此：
+    - 即使最终被 -EPERM 拦下，标记也已经写入；
+    - 举例：用户在 123/ 下执行 `echo x > 123/new.txt` 被拒（无空文件残留），
+      但 123/ 及其祖先已经被标记，随后 `mv 123 abc/` 会被拦；
+    - 这是有意的设计：被拒绝的受保护文件操作同样说明该目录有受保护内容活动，
+      代价是会产生“只尝试过、没成功”的保守标记（见 5.9 与第十节）。
+
+5.5 打标的范围与深度
+    - 只向上打标，不向下：内核拿不到目录内容，向下枚举在 BPF 里不可行；
+    - 深度 16 层：覆盖常见业务目录层级，超过 16 层的祖先不会被标记，
+      此时移动第 17 层以上的祖先不会因这条链命中；
+    - 每层都是 O(1) hash 操作，与目录大小无关；
+    - 移动目录后标记跟着 inode 走，不需要重新打标。
+
+5.6 幂等、早停与覆盖语义
+    - 同一目录再次被同一规则命中：第一层查表即命中且值相同 → 立即 break，
+      所以稳态下每次受保护文件操作只多 1 次 hash 查表（约 0.1µs 量级），
+      不会重复做 16 次写；
+    - 同一目录被“另一条规则”命中（例如先 txt 后 html）：值会被覆盖为新的规则位号，
+      后续信任判断按新位号查 extort_trusted；这是“最后命中优先”，不是位图合并；
+    - 标记只增不减：删除文件不撤销（判断“是否最后一个”代价太高），
+      因此目录内 txt 全部删除后，目录移动仍会被拦，属保守策略。
+
+5.7 标记的消费（读标记的地方）
+    extort_check_impl (:876-886)：仅当
+      - 前面所有匹配都没命中，
+      - dentry 有 inode 且是目录，
+      - op_type == OP_RENAME，
+    才按该目录的 (dev,ino) 查 extort_dir_marks；命中则 idx=标记值、matched=1，
+    之后走与后缀规则完全相同的上报/阻断流程（含 TPNC 信任位图判断）。
+    mkdir / rmdir / file_open 都不会读这张表。
+
+5.8 标记的传播与生命周期
+    - 传播：extort_inode_rename 在 old_dentry 检查通过后调用 extort_propagate_dir_mark(:770)，
+      若被移动的目录本身有标记，就把同一规则位号写到“新位置”的祖先链上
+      （protect 模式下移动已被拦，实际主要服务 monitor 模式）；
+    - 清理：策略刷新时 clear_extort_policy_bpf 只删除用户态播种过的 key
+      （active_extort_mark_keys），内核增量打标产生的条目保留，因为它们是“内容事实”；
+    - 容量：extort_dir_marks 上限 8192 条目录，写满后新条目静默失败，
+      只降低命中率，不阻断任何业务。
+
+5.9 两个典型时序
+    【场景 A：protect 模式，用户整理目录】
+      echo x > /home/zebra/123/new.txt
+        → lsm/inode_create（dentry=123/new.txt，negative）
+        → 后缀 txt 命中，matched=1
+        → mark_chain：先写 123，再写 /home/zebra、/home、/（各 1 次查+写）
+        → 上报 EVENT_EXTORT(blocked=1) → 返回 -EPERM，文件不落盘
+      mv /home/zebra/123 /home/zebra/abc/
+        → lsm.s/extort_inode_rename（old_dentry=123，目录）
+        → 后缀不匹配（目录名无后缀）→ 查 extort_dir_marks(123) 命中
+        → 上报 blocked=1 → 返回 -EPERM，mv 失败，目录未移动
+
+    【场景 B：未触碰过的存量目录】
+      策略生效前已存在 /home/zebra/pre/keep.txt，生效后未做任何 create/delete/rename
+        → 没有任何一次“后缀命中”发生 → pre 不在表里
+      mv /home/zebra/pre /home/zebra/abc/
+        → 查 extort_dir_marks(pre) 未命中 → 放行
+        → 但目录里的 keep.txt 仍受全局后缀规则保护：后续 open/写/删/改名照样被拦
+      这是当前唯一需要“扫盘播种”才能覆盖的缺口（见第十节第 1 条）。
+
+
+5.10 完整示例：一条命令到底写了几条标记
+    假设策略只有一条后缀规则 .txt（位号 idx=0），目录结构如下：
+
+      /
+      └── home
+          └── zebra
+              ├── data
+              │   └── reports
+              │       └── 2026
+              │           └── q1
+              │               └── a.txt
+              └── misc
+                  └── b.dat
+
+    【步骤 1】mkdir -p /home/zebra/data/reports/2026/q1
+      走 lsm/inode_mkdir，只看 extort_dirs（为空）→ 放行，不打标。
+      extort_dir_marks：空。
+
+    【步骤 2】echo hello > /home/zebra/data/reports/2026/q1/a.txt
+      钩子：protect 模式下 lsm.s/inode_create（dentry 为 negative，名字 a.txt）
+      1) 后缀匹配 extort_suffixes["txt"] → 命中，idx=0；
+      2) 打标：从 dentry->d_parent 开始向上，逐个写 (dev,ino)→0：
+
+         | 顺序 | 目录                        | 说明 |
+         |------|-----------------------------|------|
+         | 1    | /home/zebra/data/reports/2026/q1 | 文件所在目录 |
+         | 2    | /home/zebra/data/reports/2026    | 上一级 |
+         | 3    | /home/zebra/data/reports         | |
+         | 4    | /home/zebra/data                 | |
+         | 5    | /home/zebra                      | |
+         | 6    | /home                            | |
+         | 7    | /                                | 到根，d_parent 指向自身后停止 |
+
+         共 7 次“查表 + 写表”（不足 16 层，按实际层数停）；
+      3) 上报 EVENT_EXTORT（blocked=1, op=CREATE）；
+      4) 返回 -EPERM → 文件不落盘（不会留下 0 字节 a.txt）。
+      注意：虽然文件没创建成功，上面 7 条标记已经写入（打标在 deny 之前，见 5.4）。
+
+    【步骤 3】再执行 echo hi > /home/zebra/data/reports/2026/q1/c.txt
+      1) 后缀命中 idx=0；
+      2) 打标第 1 层 q1 时查表发现已经是 0 → 早停，直接结束（只 1 次查表，不再写 6 条）；
+      3) 仍然 -EPERM。
+      这就是“稳态成本 = 一次 hash 查表”的原因。
+
+    【步骤 4】mkdir /home/zebra/archive && mv /home/zebra/data /home/zebra/archive/
+      （同文件系统，纯目录 rename；跨盘 mv 是“复制+删除”，见下）
+      钩子：lsm.s/extort_inode_rename（old_dentry=data，目录）
+      1) old_dentry 名字 "data" 无后缀 → 后缀不命中；
+      2) 查 extort_dir_marks[(dev,ino(data))] → 命中，idx=0；
+      3) 信任进程判断（当前 shell 不在 extort_trusted）→ 上报 blocked=1 → -EPERM。
+      结果：mv 失败，data 及其内容完全不动。
+
+    【步骤 5】mv /home/zebra/misc /home/zebra/archive/
+      1) 名字 "misc" 无后缀；
+      2) 查标记：misc 从未有受保护文件操作 → 未命中；
+      3) 最终放行（b.dat 不受保护）。
+      说明：只有“受保护内容活动过”的目录才会被拦，普通目录整理不受影响。
+
+    【步骤 6】rm -r /home/zebra/data/reports
+      钩子：对 reports/2026/q1/a.txt 逐个走 lsm.s/inode_unlink
+      1) 后缀命中 idx=0（同时再次打标，命中的祖先已存在，早停）；
+      2) -EPERM → 该文件删除失败。
+      结果：rm 在第一个受保护文件处停下，q1 目录保持非空，其余文件不会被删。
+
+    【对比：存量目录（已知缺口）】
+      若 a.txt 在策略生效前就存在，且生效后从未被 create/delete/rename 触碰：
+      - extort_dir_marks 里没有任何一条记录；
+      - mv /home/zebra/data /home/zebra/archive/ → 查表未命中 → 放行；
+      - 但移动后 a.txt 仍在全局后缀规则保护下：open/写/删/改名照样 -EPERM。
+      这就是为什么“目录移动”要么靠增量打标覆盖（本实现），要么靠扫盘播种补齐
+      （会把 /home、/usr 等大量目录标上，代价见第九节）。
+
+    【深度边界示例】
+      若文件在第 20 层：/a/b/.../t19/f.txt（f.txt 的父目录是 t19）
+      从 t19 向上只能写 16 层（t19、t18、…、t3），t2、t1、/a 不会被标记；
+      此时 mv 第 3 层以上的祖先不会被这条链命中——这是深度上限的后果，
+      实际业务层级很少超过 16，可按需调整 EXTORT_MARK_DEPTH。
+
+    【monitor 模式的差异】
+      同一步骤 2，protect=0 时：
+      - lsm.s/inode_create 不挂检查，文件正常落盘；
+      - 但 file_open 里 file->f_mode 带 FMODE_CREATED，后缀命中即打标（5.2 表格第 3 行）；
+      - 事件 blocked=0，返回 0（只告警），打标结果与 protect 模式一致，
+        所以之后 mv 该目录在 monitor 模式下同样会上报告警（但不会阻断）。
+
+六、具体文件规则
+----------------
+1. 解析：parse_extort_file_rules（crates/ebpf_backend/src/dpi_parser.rs:464）
+   - 条件：rule_type==1 && action==3 && key 以 '/' 开头且不以 '/' 结尾；
+   - 这类规则以前既不是后缀也不是目录规则，在 eBPF 侧会被直接丢弃。
+2. 下发：commit_extort_bpf → seed_extort_file_rule（lib.rs:4140）
+   - 取 path 的 file_name 与 parent，stat 父目录得到 (dev,ino)，写 extort_file_names；
+   - 从最近存在的祖先开始，逐层写 extort_dir_marks（mark_dir_chain，最多 32 层）；
+   - 文件在策略生效前就存在也覆盖，因为路径由策略给出，不需要扫盘；
+   - 路径暂不存在时只标记已存在的祖先目录，并打 warn 日志。
+3. 门控：set_extort_file_rule_count（lib.rs:4120）把有效条数写入 extort_file_rule_count，
+   为 0 时内核不做名字查表。
+4. 位号分配：后缀 0..n-1，目录规则 n..n+m-1，具体文件规则 n+m..，整体不超过 32。
+
+
+七、用户态下发与清理（crates/ebpf_backend/src/lib.rs）
+---------------------------------------------------------
+1. commit_extort_bpf（:4305）
+   - clear_extort_policy_bpf() 先清历史条目；
+   - 写后缀表 → 展开目录规则（expand_extort_dir，预算 900 个子目录）→ 播种具体文件规则；
+   - TPNC：只取 rule_type==99 的条目，把 MD5 翻成 (dev,inode) 写 extort_trusted，
+     mask = 该进程允许的规则位图；未解析的 hash 留在 extort_trust_hashes，进程后续被发现时补写。
+2. clear_extort_policy_bpf（:3940）
+   - 删除 active_extort_suffix_keys / dir_keys / file_keys / mark_keys 记录的 key；
+   - 把 extort_file_rule_count 置 0；
+   - 只清用户态写过的标记，内核增量打标产生的条目保留（它们表示“目录里确实出现过受保护文件”）。
+3. 日志：每次下发打印
+   `勒索防护: X 条后缀规则, Y 条目录规则, Z 条具体文件规则, N 个信任进程, 已解析 a 个, 待发现 b 个`。
+
+
+八、事件上报
+------------
+- 统一结构 struct unified_event（type/op_type/blocked/pid/uid/parent_dev/parent_ino/
+  exe_dev/exe_ino/comm/path/cmdline/cwd），走 event_ringbuf（256KB）。
+- 勒索事件 type=EVENT_EXTORT(5)，blocked=1 表示已阻断。
+- 只有确认命中规则时才补全全路径（bpf_d_path），未命中不产生额外开销。
+- mkdir 钩子不可睡眠，使用 send_monitor_event_nocwd 版本（不带 cwd/cmdline）。
+
+
+九、性能分析
+------------
+1. 未命中任何规则（绝大多数文件操作）
+   - 增量：一条已有分支判断；不新增 map 查表、不打标。
+   - 与防篡改的关系：勒索检查在 file_open 中位于防篡改之前，但两者互不影响；
+     防篡改的 dir_policies / tamper_trusted 逻辑未改动。
+2. 后缀命中（txt/html 等）
+   - create/delete/rename（monitor 模式下的新建走 file_open + FMODE_CREATED）：
+     首次最多 16 次查表 + 16 次更新（估算 2~5µs）；
+     同一目录后续命中因早停只做 1 次查表（约 0.1µs 量级）。
+   - open（读/写）：只做 1 次后缀 hash 查表，不打标。
+   - 参考量级：哈希 map 更新约 200~500ns/次；文件创建本身约几十 µs，
+     因此首次打标的相对开销在个位数百分比以内；持续大量新建 txt 的场景才会体现。
+3. 目录 rename
+   - 仅当目标是目录且 op_type==OP_RENAME 时多 1 次 map 查表；rename 不是热路径。
+4. 具体文件规则
+   - 有规则时，每次文件操作多 1 次 ARRAY 查表（几十 ns）；
+     若规则数 > 0，再对“父目录+文件名”做一次 HASH 查表（272 字节 key，约 200~400ns）；
+   - 规则数为 0 时完全跳过，热路径零成本。
+5. 内存
+   - extort_dir_marks 8192 条 × (16B key + 4B value + 开销) ≈ 400KB；
+   - extort_file_names 2048 条 × (272B key + 4B value) ≈ 600KB；
+   - 其余表合计 < 200KB。
+6. 加载期
+   - 程序指令数增加（新增 3 个 noinline 辅助函数），verifier 校验时间略增，属一次性成本；
+   - 实测可在 7.3 内核正常加载，无 verifier 报错。
+7. 与“策略下发时扫盘播种”方案对比
+   - 本实现：下发不扫盘，零启动 I/O；代价是策略生效前就存在且从未被触碰的目录漏判；
+   - 扫盘方案：一次全盘遍历（分钟级 I/O），且会把 /home、/usr/share、/var/log 等
+     所有含 txt 的目录全部标记，导致这些树下目录移动大面积被拦，8192 条表容量也不够；
+   - 折中：扫描根可配、默认关闭。
+
+
+十、已知边界（当前实现不覆盖）
+------------------------------
+1. 存量文件：策略生效前就存在、之后未被 create/delete/rename 触碰的 txt，所在目录不会被打标，
+   同盘移动该目录仍放行（跨盘 mv 会因复制时创建 txt 被拦）。
+2. 硬链接：ln 未挂钩子，ln 受保护.txt 任意名 可建立硬链，
+   之后通过无后缀名写入即可修改被保护文件内容（实测 cc.txt 从 2 字节变为 17 字节）。
+3. 标记不递减：目录内 txt 全部删除后标记仍在，目录移动仍会被拦（保守）。
+4. 表上限：extort_dir_marks 8192、extort_file_names 2048，满后新条目静默写入失败，
+   只影响命中率，不影响正常业务。
+5. 跨盘 mv 被拦时，目标端已创建的空目录不会回滚（实测 /dev/shm 下留下空目录）。
+6. 读也被拦：extort_check 对 OP_READ 同样返回 -EPERM，protect 模式下 cat/tail 受保护文件会被拒绝，
+   这是既有行为，是否保留需产品确认。
+7. 具体文件规则的“路径尚不存在”场景：只标记祖先目录，不建立名字表条目，
+   该路径后续被创建时不会命中（可考虑在策略中同时配置后缀或目录规则）。
+8. 目录标记只作用于 OP_RENAME；rmdir 不加限制，避免影响正常清理。
+
+
+十一、验证记录
+--------------
+环境：/opt/osec/bpf/file_agent.bpf.o 为新构建，策略 2 条后缀规则、0 条目录规则、
+0 条具体文件规则、protect=true，用 `MagicArmor_0` 起进程实测。
+
+放行的用例：
+- 创建/重命名 .dat、mv 未打标目录、mkdir/rmdir 普通目录与已打标空目录、
+  rm -rf 仅含 .dat 的目录、chmod/touch 存量 txt。
+
+阻断的用例：
+- create .txt/.html（无空文件残留）、: > txt、>> 追加、truncate -s 0、dd 覆写、cp→.txt；
+- mv a.dat a.txt（negative dentry 目标名）、mv txt txt2；
+- 经软链接写受保护文件；
+- mv 已打标目录（含尾斜杠、mv -t、覆盖已存在空目录）、mv 已打标目录的子目录；
+- rm -r 含 txt 目录（文件完整）、跨盘 mv 含 txt 目录；
+- 目录被移动后，内部 txt 再次写入仍阻断。
+
+具体文件规则（当前策略无此规则，直接向 extort_file_names / extort_dir_marks /
+extort_file_rule_count 注入数据验证内核链路）：
+- 写入被点名文件：阻断；mv 其所在目录：阻断；把规则数置 0 后同一写入放行。
+
+说明：两轮脚本共 40 项断言，除 2 项因用例设计（/tmp 为 tmpfs；前一步被拦操作已打标）
+调整预期外全部通过。
+
+
+十二、代码位置索引
+------------------
+BPF（ebpf-probes/bpf/file_agent.bpf.c）
+- map 定义：:179 extort_suffixes / :187 extort_dirs / :198 extort_dir_marks /
+  :207 extort_file_names / :215 extort_file_rule_count / :223 extort_switches / :237 extort_trusted
+- 开关与信任：:655 extort_enabled / :661 extort_protect_mode / :668 is_extort_trusted
+- 后缀匹配：:713 extort_suffix_match
+- 打标：:746 extort_mark_chain；传播：:770 extort_propagate_dir_mark
+- 主判定：:805 extort_check_impl；包装：:896 extort_check
+- 钩子：:930 file_open / :1049 inode_create / :1149 inode_unlink / :1227 inode_rename /
+  :1356 inode_mkdir / :1420 extort_inode_rename / :1453 inode_rmdir
+
+用户态（crates/ebpf_backend/src）
+- dpi_parser.rs：:420 parse_extort_dir_rules / :464 parse_extort_file_rules / :514 parse_extort_rules
+- lib.rs：:3940 clear_extort_policy_bpf / :4012 write_extort_suffix_bpf / :4045 write_extort_dir_bpf /
+  :4070 write_extort_file_name_bpf / :4095 write_extort_mark_bpf / :4120 set_extort_file_rule_count /
+  :4140 seed_extort_file_rule / :4190 mark_dir_chain / :4217 expand_extort_dir /
+  :4270 write_extort_trust_bpf / :4305 commit_extort_bpf
+
+
+十三、后续可选项
+----------------
+1. 加 lsm/inode_link 钩子：拒绝对受保护后缀文件建立硬链接，堵住硬链接改写（改动最小）。
+2. 具体文件规则补充“路径不存在时的名字表”与 create 提前拦截。
+3. 扫描播种做成配置项（扫描根、深度、预算），默认关闭；同时把 extort_dir_marks 上限调大。
+4. 评估读拦截是否符合产品语义（是否需要只对写/删/改名生效）。
+5. 标记引用计数，用于目录内受保护文件清空后撤销标记，降低长期误报。

@@ -1,0 +1,129 @@
+勒索防护下目录 mv 不触发问题分析
+================================
+
+一、需求理解
+------------
+勒索防护配置保护后缀 txt/html。某目录内存在 .txt 文件时，用户执行：
+
+    mv /path/dir_with_txt /other/path/
+
+期望像 rm -r 一样触发勒索告警/阻断，但当前没有触发；rm -r 可以触发。
+
+二、结论
+--------
+1. 这不是防篡改 rename 那个“目录名不匹配文件后缀”的漏洞，两者机制不同。
+2. 同一文件系统内 mv 目录只触发目录本身的 rename，不会对目录内的 .txt 文件发起
+   open/write/unlink/rename 等操作。
+3. 勒索后缀规则只按文件名后缀匹配。extort_check_impl() 对目录显式跳过后缀匹配，
+   之后只查 extort_dirs（目录型勒索规则）。
+   当前策略只有 txt/html 后缀规则，extort_dirs 为空，因此目录 mv 不触发。
+4. 文件内容并没有失去保护：目录移动后，里面的 .txt 在后续被打开、写入、删除、
+   改名时仍会按全局后缀规则命中并拦截。
+5. 跨文件系统的 mv 会触发，因为 mv 实际执行“复制 + 删除”，会创建/删除 .txt 文件。
+
+三、相关代码路径
+----------------
+1. 目录 rename 入口
+   ebpf-probes/bpf/file_agent.bpf.c:1313
+   enforce_extort_inode_rename()
+   对 old_dentry / new_dentry 分别调用 extort_check(..., OP_RENAME, ...)。
+
+2. extort_check_impl() 的目录处理
+   ebpf-probes/bpf/file_agent.bpf.c:737
+   - 754-756：inode 存在且不是 S_IFDIR 时才做 extort_suffix_match()；
+     目录直接跳过后缀匹配。
+   - 764-770：查父目录 extort_dirs。
+   - 771-780：查目标目录 inode extort_dirs。
+   所以只有目录型勒索规则才能在 rename 目录时命中。
+
+3. rm -r 为什么会触发
+   ebpf-probes/bpf/file_agent.bpf.c:1066
+   inode_unlink 中对每个被删除的 .txt 文件调用 extort_check(OP_DELETE)，
+   文件名后缀命中 txt，因此触发。
+
+4. 新建文件为什么能提前拦截
+   ebpf-probes/bpf/file_agent.bpf.c:965-977
+   inode_create 在 protect 模式下提前做 extort_check(OP_CREATE)，
+   避免到 file_open 才拦截而留下 0 字节空文件。
+
+5. 目录型勒索规则的解析与下发
+   crates/ebpf_backend/src/dpi_parser.rs:423  parse_extort_dir_rules()
+   规则条件：rule type=1（勒索） + action=0（include dir）
+   crates/ebpf_backend/src/lib.rs:4040      expand_extort_dir()
+   下发时把规则目录及已存在子目录写入 extort_dirs。
+   crates/ebpf_backend/src/lib.rs:4162      commit_extort_bpf() 中调用展开。
+
+四、与防篡改 rename 问题的区别
+------------------------------
+防篡改：
+- 策略以目录 inode 为键，rename 时查父目录策略；
+- 旧代码 rename_lookup_policy() 对目录名也执行 check_suffix()；
+- 目录名通常不带 .txt，后缀不匹配就放行；
+- 这会让“移动整个受保护目录”绕过策略，是真正的过滤漏洞；
+- 已修复（提交 255e189）：目录 rename 跳过文件名/后缀过滤，只看 OP_RENAME 操作位。
+
+勒索：
+- 后缀规则是全局文件名规则，不依赖目录 inode；
+- extort_check_impl() 对目录跳过文件后缀匹配是设计行为；
+- 目录移动不触发是“保护粒度”问题，不是后缀匹配写错；
+- 目录内文件移走后仍受全局后缀规则保护。
+
+另一个相邻小缺口（非本次目录移动问题）：
+- rename 的目标名是 negative dentry（目标文件尚不存在）时，
+  extort_check_impl() 目前只在 op_type == OP_CREATE 时按文件名做后缀匹配；
+- 因此 mv a /tmp/a.txt 这类目标名新建的 rename，目标名的后缀没有被检查；
+- 源名字仍会检查，若源是 .txt 仍会拦截；
+- 如需覆盖目标名，可把条件扩展为 OP_CREATE || OP_RENAME。
+
+五、可行方案
+------------
+方案 A：配置目录型勒索规则（推荐）
+- 服务端下发 rule type=1 + action=0 的目录规则；
+- 规则目录及子目录写入 extort_dirs；
+- 目录 rename 时通过 extort_dirs 命中，protect 模式阻断，monitor 模式告警；
+- 优点：不需要在内核遍历目录内容，性能可控；
+- 缺点：需要明确要保护的目录范围；策略下发时是快照，
+  下发后新建的很深层子目录不会自动加入 extort_dirs（与防篡改递归展开相同限制）。
+
+方案 B：用户态维护“目录包含受保护后缀文件”索引 + BPF map
+- 用户态扫描目录，标记包含 .txt/.html 的目录及其祖先；
+- 文件创建/删除/改名时增量维护；
+- 目录 rename 时 BPF 查该标记，命中则告警/阻断；
+- 优点：纯后缀规则也能拦截目录移动；
+- 缺点：
+  * 需要全盘或指定范围扫描，启动/策略下发成本高；
+  * 删除文件时难以廉价判断是否最后一个，可能保守保留标记（误报）；
+  * agent 启动前已存在、且从未被访问的文件需要扫描才能标记；
+  * 需要新增 map、扫描任务和一致性维护。
+
+方案 C：目录 rename 一律告警/阻断
+- 只要目录非空或存在后缀规则就触发；
+- 实现简单，但会误伤正常的目录整理/发布操作，噪声大，不推荐。
+
+方案 D：保持现状
+- 勒索只做文件级保护，目录移动本身不算文件操作；
+- 移动后的文件仍受后缀规则保护；
+- 适合“只要文件内容不被加密/删除”的产品语义。
+
+六、建议
+--------
+- 若产品要求“含受保护文件的目录不能被移走”，优先用方案 A，配置目录型勒索规则；
+- 若必须只靠后缀规则实现，选方案 B，但需要先确定扫描范围、性能预算和误报策略；
+- 方案 C 不建议默认开启。
+
+七、当前代码状态（供参考）
+--------------------------
+- 防篡改默认不管理目录创建/删除；
+- TAMPER_DIR_GUARD=1 时按策略 OP_CREATE / OP_DELETE 位阻断或告警；
+- 目录 rename 已修复为不看文件后缀，只看 OP_RENAME；
+- 勒索新建文件已在 inode_create 提前拦截，避免留下空文件；
+- 以上改动已同步到：
+  feat/policy-db-single-source       255e189
+  feat/policy-db-single-source-804   8a5e6fd
+  feat/policy-db-single-source-vpn   6123ae2
+
+八、待确认
+----------
+1. 同文件系统 mv 目录是否必须“阻断”，还是“告警”即可？
+2. 是否接受用目录型勒索规则覆盖该场景？
+3. 如果坚持纯后缀规则，是否接受方案 B 的扫描/误报成本？

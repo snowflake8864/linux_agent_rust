@@ -186,6 +186,34 @@ struct {
     __type(value, __u32);
 } extort_dirs SEC(".maps");
 
+// 目录内容标记：该目录（及其祖先）下出现过受保护后缀文件，value 为命中的规则索引。
+// 内核无法在 rename 时枚举目录内容，只能在受保护文件操作时增量打标；
+// 目录 rename/移动时查这张表判断“目录里含受保护文件”。
+#define EXTORT_MARK_DEPTH 16
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct dir_key);
+    __type(value, __u32);
+} extort_dir_marks SEC(".maps");
+
+// 具体文件勒索规则：父目录 inode + 文件名 → 规则索引。
+// 用名字索引而不是文件 inode，覆盖“删除后同名重建 / 被替换”导致 inode 变化的情况。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 2048);
+    __type(key, struct file_name_key);
+    __type(value, __u32);
+} extort_file_names SEC(".maps");
+
+// 具体文件规则数量；为 0 时热路径跳过 extort_file_names 查表（64 字节名字 hash 不便宜）。
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} extort_file_rule_count SEC(".maps");
+
 // [0]=启用(EXTORTION_SWITCH), [1]=拦截模式(EXTORTION_PROTECT)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -713,6 +741,46 @@ static __always_inline int extort_suffix_match(const char *filename, __u32 *matc
     return 1;
 }
 
+// 给 dentry 的父目录及其祖先打“含受保护文件”标记，最多上溯 EXTORT_MARK_DEPTH 层。
+// 只在命中后缀规则时调用，普通文件操作不产生额外开销。
+static __noinline int extort_mark_chain(struct dentry *dentry, __u32 idx) {
+    struct dentry *cur = BPF_CORE_READ(dentry, d_parent);
+    #pragma unroll
+    for (int i = 0; i < EXTORT_MARK_DEPTH; i++) {
+        if (!cur) break;
+        struct inode *inode = BPF_CORE_READ(cur, d_inode);
+        if (!inode) break;
+        struct dir_key k;
+        k.dev = (__u32)kernel_dev_to_user(BPF_CORE_READ(inode, i_sb, s_dev));
+        k.inode = BPF_CORE_READ(inode, i_ino);
+        // 早停：该目录已被同一规则标记，说明它的祖先在首次打标时已一并标记，
+        // 不必再逐层查写（稳态下每次只需一次查表）。
+        __u32 *old = bpf_map_lookup_elem(&extort_dir_marks, &k);
+        if (old && *old == idx) break;
+        bpf_map_update_elem(&extort_dir_marks, &k, &idx, BPF_ANY);
+        struct dentry *up = BPF_CORE_READ(cur, d_parent);
+        if (up == cur) break;
+        cur = up;
+    }
+    return 0;
+}
+
+// 已打标的目录被移到新位置时，把标记带到新父目录链，
+// 避免之后整体移动新位置的上层目录时漏判。
+static __noinline int extort_propagate_dir_mark(struct dentry *old_dentry,
+                                               struct dentry *new_dentry) {
+    struct inode *inode = BPF_CORE_READ(old_dentry, d_inode);
+    if (!inode) return 0;
+    if ((BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFDIR) return 0;
+    struct dir_key k;
+    k.dev = (__u32)kernel_dev_to_user(BPF_CORE_READ(inode, i_sb, s_dev));
+    k.inode = BPF_CORE_READ(inode, i_ino);
+    __u32 *v = bpf_map_lookup_elem(&extort_dir_marks, &k);
+    if (!v) return 0;
+    __u32 idx = *v;
+    return extort_mark_chain(new_dentry, idx);
+}
+
 // 统一 LSM 返回值：显式分支返回常量，避免 clang 把 `cond ? -EPERM : 0`
 // 优化成 `r6 = -r6`。后者在部分内核/clang 组合下会让 verifier 认为 R0
 // 是 unknown scalar，从而报 "At program exit the register R0 has unknown
@@ -754,11 +822,22 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         umode_t mode = BPF_CORE_READ(inode, i_mode);
         if ((mode & S_IFMT) != S_IFDIR) {
             matched = extort_suffix_match(filename, &idx);
+            // 只在创建/删除/改名时给目录打标，file_open 的读热路径不打标，
+            // 避免大量读 txt 的场景产生额外开销。
+            // monitor 模式下 inode_create 不提前拦截，新建文件走 file_open，
+            // 这里用 FMODE_CREATED 识别“这次 open 创建的文件”，同样打标。
+            if (matched) {
+                int mark = (op_type == OP_CREATE || op_type == OP_DELETE || op_type == OP_RENAME);
+                if (!mark && file && (BPF_CORE_READ(file, f_mode) & FMODE_CREATED))
+                    mark = 1;
+                if (mark) extort_mark_chain(dentry, idx);
+            }
         }
-    } else if (op_type == OP_CREATE) {
-        // inode_create 阶段 dentry 还是 negative（尚无 inode），
-        // 按待创建文件名做后缀匹配，才能在真正落盘前拦截。
+    } else if (op_type == OP_CREATE || op_type == OP_RENAME) {
+        // inode_create / rename 目标是 negative dentry（尚无 inode）时按目标名做后缀匹配：
+        // 既能在真正落盘前拦截创建，也堵住 `mv x.dat x.txt` 这类改名绕过。
         matched = extort_suffix_match(filename, &idx);
+        if (matched) extort_mark_chain(dentry, idx);
     }
 
     if (!matched && parent_ino != 0) {
@@ -775,6 +854,35 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         tk.inode = BPF_CORE_READ(inode, i_ino);
         __u32 *v = bpf_map_lookup_elem(&extort_dirs, &tk);
         if (v) { idx = *v; matched = 1; }
+    }
+    if (!matched && parent_ino != 0) {
+        // 具体文件规则：按“父目录 + 文件名”查，覆盖 inode 变化与 negative dentry。
+        __u32 ck = 0;
+        __u32 *cnt = bpf_map_lookup_elem(&extort_file_rule_count, &ck);
+        if (cnt && *cnt) {
+            struct file_name_key *fk = &scratch->name_key;
+            fk->dir_dev = (__u64)parent_dev;
+            fk->dir_ino = parent_ino;
+            __builtin_memset(fk->name, 0, sizeof(fk->name));
+            #pragma unroll
+            for (int i = 0; i < 64; i++) {
+                fk->name[i] = filename[i];
+                if (filename[i] == '\0') break;
+            }
+            __u32 *fv = bpf_map_lookup_elem(&extort_file_names, fk);
+            if (fv) { idx = *fv; matched = 1; }
+        }
+    }
+    if (!matched && inode && op_type == OP_RENAME) {
+        // 目录 rename/移动：目录名通常不带受保护后缀，改看“目录内含受保护文件”标记。
+        umode_t dmode = BPF_CORE_READ(inode, i_mode);
+        if ((dmode & S_IFMT) == S_IFDIR) {
+            struct dir_key dk;
+            dk.dev = (__u32)kernel_dev_to_user(BPF_CORE_READ(inode, i_sb, s_dev));
+            dk.inode = BPF_CORE_READ(inode, i_ino);
+            __u32 *dv = bpf_map_lookup_elem(&extort_dir_marks, &dk);
+            if (dv) { idx = *dv; matched = 1; }
+        }
     }
 
     if (!matched) return 0;
@@ -1330,6 +1438,9 @@ int BPF_PROG(enforce_extort_inode_rename, struct inode *old_dir, struct dentry *
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(old_dentry, d_name.name));
     int er = extort_check(scratch, old_dentry, 0, OP_RENAME, old_pdev, old_pino);
     if (er) return er;
+
+    // 含受保护文件的目录被移动后，标记要跟到新位置的上层目录链。
+    extort_propagate_dir_mark(old_dentry, new_dentry);
 
     __builtin_memset(filename, 0, 64);
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(new_dentry, d_name.name));

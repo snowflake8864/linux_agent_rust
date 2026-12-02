@@ -451,6 +451,53 @@ pub fn parse_extort_dir_rules(
     out
 }
 
+/// 具体文件勒索规则（rule type=1 + action=3 + pattern key 为绝对文件路径）。
+#[derive(Debug, Clone, Default)]
+pub struct ParsedExtortFileRule {
+    pub path: String,
+    pub rule_id: Option<u32>,
+}
+
+/// 解析具体文件勒索规则：key 以 '/' 开头且不是目录（不以 '/' 结尾）。
+/// 这类规则既不是全局后缀，也不是目录规则，需要单独落到“父目录+文件名”表，
+/// 并由用户态把文件祖先目录写进目录标记表，目录被移动时才能命中。
+pub fn parse_extort_file_rules(
+    patterns: &[ParsedPattern],
+    rules: &[ParsedRule],
+) -> Vec<ParsedExtortFileRule> {
+    let pat_by_name: HashMap<&str, &ParsedPattern> =
+        patterns.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut out: Vec<ParsedExtortFileRule> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for rule in rules {
+        if rule.rule_type != 1 || rule.action != 3 {
+            continue;
+        }
+        let Some(primary) = rule.pattern_refs.first() else {
+            continue;
+        };
+        let Some(pat) = pat_by_name.get(primary.as_str()) else {
+            continue;
+        };
+        let key = pat.key.trim();
+        if !key.starts_with('/') || key.ends_with('/') {
+            continue;
+        }
+        if !seen.insert(key.to_string()) {
+            continue;
+        }
+        out.push(ParsedExtortFileRule {
+            path: key.to_string(),
+            rule_id: rule.tpnc.as_deref().and_then(|v| v.parse().ok()),
+        });
+        if out.len() >= super::types::MAX_EXTORT_RULES as usize {
+            break;
+        }
+    }
+    out
+}
+
 /// 勒索信任进程条目（来自 true_process_rt：`hash,rule_id,99`）。
 #[derive(Debug, Clone, Default)]
 pub struct ParsedTrueProcess {

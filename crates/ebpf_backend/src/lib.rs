@@ -133,6 +133,10 @@ pub struct EbpfBackend {
     active_extort_suffix_keys: Arc<Mutex<Vec<ExtortSuffixKey>>>,
     /// 目录型勒索 extort_dirs map 中已写入的 keys（clear 用）
     active_extort_dir_keys: Arc<Mutex<Vec<DirKey>>>,
+    /// 具体文件勒索 extort_file_names map 中已写入的 keys（clear 用）
+    active_extort_file_keys: Arc<Mutex<Vec<FileNameKey>>>,
+    /// 用户态播种的目录标记 extort_dir_marks keys（clear 用；内核增量打标的 key 不在此列）
+    active_extort_mark_keys: Arc<Mutex<Vec<DirKey>>>,
     /// 勒索信任进程 extort_trusted map 中已写入的 keys（clear 用）
     active_extort_trust: Arc<Mutex<Vec<ExtortProcKey>>>,
     /// 勒索策略中 hash → 允许的规则索引位图（后续发现该可执行文件时补写 extort_trusted）
@@ -714,6 +718,8 @@ impl EbpfBackend {
             active_trusted_dir_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_suffix_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_dir_keys: Arc::new(Mutex::new(Vec::new())),
+            active_extort_file_keys: Arc::new(Mutex::new(Vec::new())),
+            active_extort_mark_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_trust: Arc::new(Mutex::new(Vec::new())),
             extort_trust_hashes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_tamper_trust: Arc::new(Mutex::new(Vec::new())),
@@ -3936,6 +3942,8 @@ impl EbpfBackend {
 
         let suffix_keys = std::mem::take(&mut *self.active_extort_suffix_keys.lock().unwrap());
         let dir_keys = std::mem::take(&mut *self.active_extort_dir_keys.lock().unwrap());
+        let file_keys = std::mem::take(&mut *self.active_extort_file_keys.lock().unwrap());
+        let mark_keys = std::mem::take(&mut *self.active_extort_mark_keys.lock().unwrap());
         let trust_keys = std::mem::take(&mut *self.active_extort_trust.lock().unwrap());
         let mut loader = match self.loader.lock() {
             Ok(l) => l,
@@ -3963,6 +3971,29 @@ impl EbpfBackend {
                         let _ = dirs.remove(key);
                     }
                 }
+            }
+        }
+        if !file_keys.is_empty() {
+            if let Some(map) = bpf.map_mut("extort_file_names") {
+                if let Ok(mut files) = AyaHashMap::<_, FileNameKey, u32>::try_from(map) {
+                    for key in &file_keys {
+                        let _ = files.remove(key);
+                    }
+                }
+            }
+        }
+        if !mark_keys.is_empty() {
+            if let Some(map) = bpf.map_mut("extort_dir_marks") {
+                if let Ok(mut marks) = AyaHashMap::<_, DirKey, u32>::try_from(map) {
+                    for key in &mark_keys {
+                        let _ = marks.remove(key);
+                    }
+                }
+            }
+        }
+        if let Some(map) = bpf.map_mut("extort_file_rule_count") {
+            if let Ok(mut cnt) = AyaArray::<_, u32>::try_from(map) {
+                let _ = cnt.set(0, 0, 0);
             }
         }
         if !trust_keys.is_empty() {
@@ -4033,6 +4064,152 @@ impl EbpfBackend {
         };
         if dirs.insert(key, index, 0).is_ok() {
             self.active_extort_dir_keys.lock().unwrap().push(key);
+        }
+    }
+
+    fn write_extort_file_name_bpf(&self, key: FileNameKey, index: u32) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        let map = match bpf.map_mut("extort_file_names") {
+            Some(m) => m,
+            None => return,
+        };
+        let mut files = match AyaHashMap::<_, FileNameKey, u32>::try_from(map) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("[EbpfBackend] extort_file_names map 不可用: {}", e);
+                return;
+            }
+        };
+        if files.insert(key, index, 0).is_ok() {
+            self.active_extort_file_keys.lock().unwrap().push(key);
+        }
+    }
+
+    fn write_extort_mark_bpf(&self, key: DirKey, index: u32) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        let map = match bpf.map_mut("extort_dir_marks") {
+            Some(m) => m,
+            None => return,
+        };
+        let mut marks = match AyaHashMap::<_, DirKey, u32>::try_from(map) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("[EbpfBackend] extort_dir_marks map 不可用: {}", e);
+                return;
+            }
+        };
+        if marks.insert(key, index, 0).is_ok() {
+            self.active_extort_mark_keys.lock().unwrap().push(key);
+        }
+    }
+
+    fn set_extort_file_rule_count(&self, count: u32) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        let map = match bpf.map_mut("extort_file_rule_count") {
+            Some(m) => m,
+            None => return,
+        };
+        if let Ok(mut arr) = AyaArray::<_, u32>::try_from(map) {
+            let _ = arr.set(0, count, 0);
+        }
+    }
+
+    /// 具体文件勒索规则：写“父目录+文件名”，并把文件祖先目录打上标记，
+    /// 这样目录被整体 rename/移动时也能命中（不需要扫盘，路径由策略给出）。
+    fn seed_extort_file_rule(&self, path: &str, index: u32) {
+        use std::os::linux::fs::MetadataExt;
+        let p = Path::new(path);
+        let name = match p.file_name().and_then(|n| n.to_str()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => {
+                warn!("[EbpfBackend] 具体文件勒索规则路径非法: {}", path);
+                return;
+            }
+        };
+        let parent = match p.parent() {
+            Some(d) => d,
+            None => return,
+        };
+
+        // 1) 父目录存在时写名字表；路径暂时不存在只记祖先，落盘后靠名字表兜底不适用。
+        match std::fs::metadata(parent) {
+            Ok(md) if md.is_dir() => {
+                let pk = DirKey {
+                    dev: md.st_dev(),
+                    inode: md.st_ino(),
+                };
+                if let Some(fk) = FileNameKey::new(pk.dev, pk.inode, &name) {
+                    self.write_extort_file_name_bpf(fk, index);
+                }
+            }
+            _ => warn!(
+                "[EbpfBackend] 具体文件勒索规则路径尚不存在，仅标记祖先目录: {}",
+                path
+            ),
+        }
+
+        // 2) 从最近存在的祖先开始，把整条目录链打标。
+        let mut cur = Some(parent);
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() {
+                cur = None;
+                break;
+            }
+            if std::fs::metadata(d).map(|m| m.is_dir()).unwrap_or(false) {
+                break;
+            }
+            cur = d.parent();
+        }
+        if let Some(d) = cur {
+            self.mark_dir_chain(d, index);
+        }
+    }
+
+    /// 自底向上给目录链打标（最多 32 层），供目录 rename 判断。
+    fn mark_dir_chain(&self, start: &Path, index: u32) {
+        use std::os::linux::fs::MetadataExt;
+        let mut cur = Some(start);
+        let mut depth = 0usize;
+        while let Some(d) = cur {
+            if depth >= 32 {
+                break;
+            }
+            match std::fs::metadata(d) {
+                Ok(md) if md.is_dir() => {
+                    let key = DirKey {
+                        dev: md.st_dev(),
+                        inode: md.st_ino(),
+                    };
+                    self.write_extort_mark_bpf(key, index);
+                    if let Some(s) = d.to_str() {
+                        self.cache_dir_path(key.dev, key.inode, s);
+                    }
+                }
+                _ => break,
+            }
+            cur = d.parent();
+            depth += 1;
         }
     }
 
@@ -4129,12 +4306,13 @@ impl EbpfBackend {
         &self,
         rules: &[dpi_parser::ParsedExtortRule],
         dir_rules: &[dpi_parser::ParsedExtortDirRule],
+        file_rules: &[dpi_parser::ParsedExtortFileRule],
         true_processes: &[dpi_parser::ParsedTrueProcess],
     ) {
         self.clear_extort_policy_bpf();
 
-        if rules.is_empty() && dir_rules.is_empty() {
-            info!("[EbpfBackend] 勒索防护: 无后缀/目录规则");
+        if rules.is_empty() && dir_rules.is_empty() && file_rules.is_empty() {
+            info!("[EbpfBackend] 勒索防护: 无后缀/目录/具体文件规则");
             return;
         }
 
@@ -4167,6 +4345,25 @@ impl EbpfBackend {
             dir_budget = dir_budget.saturating_sub(1);
         }
 
+        // 具体文件规则：位号接在目录规则之后，写名字表 + 祖先目录标记。
+        let mut file_written = 0usize;
+        for (i, rule) in file_rules.iter().enumerate() {
+            let idx = rules.len() as u32 + dir_rules.len() as u32 + i as u32;
+            if idx >= MAX_EXTORT_RULES {
+                warn!(
+                    "[EbpfBackend] 勒索规则位号用尽，忽略具体文件规则: {}",
+                    rule.path
+                );
+                break;
+            }
+            self.seed_extort_file_rule(&rule.path, idx);
+            if let Some(rid) = rule.rule_id {
+                rule_id_to_idx.insert(rid, idx);
+            }
+            file_written += 1;
+        }
+        self.set_extort_file_rule_count(file_written as u32);
+
         // TPNC：hash → 允许的规则索引位图（仅 rule_type=99 为勒索信任进程）。
         let mut desired: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
@@ -4181,8 +4378,8 @@ impl EbpfBackend {
 
         if desired.is_empty() {
             info!(
-                "[EbpfBackend] 勒索防护: {} 条后缀规则, {} 条目录规则，无信任进程",
-                rules.len(), dir_written
+                "[EbpfBackend] 勒索防护: {} 条后缀规则, {} 条目录规则, {} 条具体文件规则，无信任进程",
+                rules.len(), dir_written, file_written
             );
             self.extort_trust_hashes.lock().unwrap().clear();
             return;
@@ -4227,9 +4424,10 @@ impl EbpfBackend {
 
         let resolved_n = desired.len() - pending.len();
         info!(
-            "[EbpfBackend] 勒索防护: {} 条后缀规则, {} 条目录规则, {} 个信任进程, 已解析 {} 个, 待发现 {} 个",
+            "[EbpfBackend] 勒索防护: {} 条后缀规则, {} 条目录规则, {} 条具体文件规则, {} 个信任进程, 已解析 {} 个, 待发现 {} 个",
             rules.len(),
             dir_written,
+            file_written,
             desired.len(),
             resolved_n,
             pending.len()
@@ -4346,9 +4544,15 @@ impl EbpfBackend {
         // 勒索防护：全局后缀规则 + TPNC 信任进程（与 dir_policies 独立）。
         let extort_rules = dpi_parser::parse_extort_rules(&patterns, &rules);
         let extort_dir_rules = dpi_parser::parse_extort_dir_rules(&patterns, &rules);
+        let extort_file_rules = dpi_parser::parse_extort_file_rules(&patterns, &rules);
         let tp_text = self.dpi_tp_buffer.lock().unwrap().clone();
         let true_processes = dpi_parser::parse_true_processes(&tp_text);
-        self.commit_extort_bpf(&extort_rules, &extort_dir_rules, &true_processes);
+        self.commit_extort_bpf(
+            &extort_rules,
+            &extort_dir_rules,
+            &extort_file_rules,
+            &true_processes,
+        );
         self.commit_tamper_trust_bpf(&true_processes);
 
         Ok(())
