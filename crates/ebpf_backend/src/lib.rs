@@ -123,6 +123,8 @@ pub struct EbpfBackend {
     dpi_tp_buffer: Arc<Mutex<String>>,
     /// Active dir_policies keys for clear operations
     active_dir_keys: Arc<Mutex<Vec<DirKey>>>,
+    /// 祖先策略 dir_policy_ancestors map 已写入 keys（clear 用）
+    active_dir_ancestor_keys: Arc<Mutex<Vec<DirKey>>>,
     /// Active file_policies keys (具体文件) for clear operations
     active_file_keys: Arc<Mutex<Vec<DirKey>>>,
     /// Active file_name_policies keys (父目录+文件名兜底) for clear operations
@@ -133,6 +135,8 @@ pub struct EbpfBackend {
     active_extort_suffix_keys: Arc<Mutex<Vec<ExtortSuffixKey>>>,
     /// 目录型勒索 extort_dirs map 中已写入的 keys（clear 用）
     active_extort_dir_keys: Arc<Mutex<Vec<DirKey>>>,
+    /// 目录型勒索 extort_dir_ancestors map 中已写入的 keys（clear 用）
+    active_extort_ancestor_keys: Arc<Mutex<Vec<DirKey>>>,
     /// 勒索信任进程 extort_trusted map 中已写入的 keys（clear 用）
     active_extort_trust: Arc<Mutex<Vec<ExtortProcKey>>>,
     /// 勒索策略中 hash → 允许的规则索引位图（后续发现该可执行文件时补写 extort_trusted）
@@ -709,11 +713,13 @@ impl EbpfBackend {
             dpi_rule_buffer: Arc::new(Mutex::new(String::new())),
             dpi_tp_buffer: Arc::new(Mutex::new(String::new())),
             active_dir_keys: Arc::new(Mutex::new(Vec::new())),
+            active_dir_ancestor_keys: Arc::new(Mutex::new(Vec::new())),
             active_file_keys: Arc::new(Mutex::new(Vec::new())),
             active_file_name_keys: Arc::new(Mutex::new(Vec::new())),
             active_trusted_dir_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_suffix_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_dir_keys: Arc::new(Mutex::new(Vec::new())),
+            active_extort_ancestor_keys: Arc::new(Mutex::new(Vec::new())),
             active_extort_trust: Arc::new(Mutex::new(Vec::new())),
             extort_trust_hashes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_tamper_trust: Arc::new(Mutex::new(Vec::new())),
@@ -3237,9 +3243,15 @@ impl EbpfBackend {
     /// Remove all entries from the dir_policies BPF map.
     fn clear_dir_policies_bpf(&self) {
         let dir_keys = std::mem::take(&mut *self.active_dir_keys.lock().unwrap());
+        let dir_ancestor_keys =
+            std::mem::take(&mut *self.active_dir_ancestor_keys.lock().unwrap());
         let file_keys = std::mem::take(&mut *self.active_file_keys.lock().unwrap());
         let file_name_keys = std::mem::take(&mut *self.active_file_name_keys.lock().unwrap());
-        if dir_keys.is_empty() && file_keys.is_empty() && file_name_keys.is_empty() {
+        if dir_keys.is_empty()
+            && dir_ancestor_keys.is_empty()
+            && file_keys.is_empty()
+            && file_name_keys.is_empty()
+        {
             return;
         }
         let mut loader = match self.loader.lock() {
@@ -3254,6 +3266,15 @@ impl EbpfBackend {
             if let Some(map) = bpf.map_mut("dir_policies") {
                 if let Ok(mut dirs) = AyaHashMap::<_, DirKey, DirPolicy>::try_from(map) {
                     for key in &dir_keys {
+                        let _ = dirs.remove(key);
+                    }
+                }
+            }
+        }
+        if !dir_ancestor_keys.is_empty() {
+            if let Some(map) = bpf.map_mut("dir_policy_ancestors") {
+                if let Ok(mut dirs) = AyaHashMap::<_, DirKey, AncestorGuard>::try_from(map) {
+                    for key in &dir_ancestor_keys {
                         let _ = dirs.remove(key);
                     }
                 }
@@ -3418,6 +3439,78 @@ impl EbpfBackend {
                     key.dev, key.inode, policy.ops_mask, policy.action, policy.recursive, policy.filter_type);
             }
             Err(e) => warn!("[EbpfBackend] DPI: insert dir_policy failed: {}", e),
+        }
+    }
+
+    /// 写入（覆盖）某祖先的聚合守卫；key 的清理跟踪由调用方按本次下发去重。
+    fn write_dir_policy_ancestor_bpf(&self, key: DirKey, guard: AncestorGuard) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        let map_data = match bpf.map_mut("dir_policy_ancestors") {
+            Some(m) => m,
+            None => {
+                warn!("[EbpfBackend] DPI: dir_policy_ancestors map unavailable");
+                return;
+            }
+        };
+        let mut ancestors = match AyaHashMap::<_, DirKey, AncestorGuard>::try_from(map_data) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("[EbpfBackend] DPI: ancestors try_from failed: {}", e);
+                return;
+            }
+        };
+        if let Err(e) = ancestors.insert(key, guard, 0) {
+            warn!("[EbpfBackend] DPI: ancestor guard insert failed: {}", e);
+        }
+    }
+
+    /// 防篡改目录策略：把规则目录的祖先链写入 dir_policy_ancestors。
+    /// 每个祖先存放覆盖它的所有策略合并后的聚合守卫；严格语义要求对
+    /// 每条阻断策略都受信任，所以同一祖先被多条规则覆盖时必须逐条合并，
+    /// 不能见到已有条目就提前停。guards 为本次下发的累积状态。
+    fn seed_tamper_ancestors(
+        &self,
+        root: &str,
+        policy: DirPolicy,
+        guards: &mut std::collections::HashMap<DirKey, AncestorGuard>,
+    ) {
+        use std::os::linux::fs::MetadataExt;
+        // 纯用户态上限，防止异常路径；正常业务层级远小于此。
+        const MAX_DEPTH: usize = 32;
+        let mut cur = match std::path::Path::new(root).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => return,
+        };
+        for _ in 0..MAX_DEPTH {
+            if let Ok(md) = std::fs::metadata(&cur) {
+                if md.is_dir() {
+                    let key = DirKey {
+                        dev: md.st_dev(),
+                        inode: md.st_ino(),
+                    };
+                    let first = !guards.contains_key(&key);
+                    let guard = guards.entry(key).or_default();
+                    guard.merge(&policy);
+                    let merged = *guard;
+                    self.write_dir_policy_ancestor_bpf(key, merged);
+                    if first {
+                        self.active_dir_ancestor_keys.lock().unwrap().push(key);
+                    }
+                }
+            }
+            // 先取到 owned 父路径再赋值，避免在借用 cur 的同时改写 cur。
+            let parent = match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => break,
+            };
+            cur = parent;
         }
     }
 
@@ -3933,6 +4026,8 @@ impl EbpfBackend {
 
         let suffix_keys = std::mem::take(&mut *self.active_extort_suffix_keys.lock().unwrap());
         let dir_keys = std::mem::take(&mut *self.active_extort_dir_keys.lock().unwrap());
+        let ancestor_keys =
+            std::mem::take(&mut *self.active_extort_ancestor_keys.lock().unwrap());
         let trust_keys = std::mem::take(&mut *self.active_extort_trust.lock().unwrap());
         let mut loader = match self.loader.lock() {
             Ok(l) => l,
@@ -3958,6 +4053,15 @@ impl EbpfBackend {
                 if let Ok(mut dirs) = AyaHashMap::<_, DirKey, u32>::try_from(map) {
                     for key in &dir_keys {
                         let _ = dirs.remove(key);
+                    }
+                }
+            }
+        }
+        if !ancestor_keys.is_empty() {
+            if let Some(map) = bpf.map_mut("extort_dir_ancestors") {
+                if let Ok(mut ancestors) = AyaHashMap::<_, DirKey, u32>::try_from(map) {
+                    for key in &ancestor_keys {
+                        let _ = ancestors.remove(key);
                     }
                 }
             }
@@ -4087,6 +4191,76 @@ impl EbpfBackend {
         }
     }
 
+    /// 写入（覆盖）某祖先的规则覆盖位图；key 的清理跟踪由调用方按本次下发去重。
+    fn write_extort_ancestor_bpf(&self, key: DirKey, covering: u32) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        let map = match bpf.map_mut("extort_dir_ancestors") {
+            Some(m) => m,
+            None => return,
+        };
+        let mut ancestors = match AyaHashMap::<_, DirKey, u32>::try_from(map) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("[EbpfBackend] extort_dir_ancestors map 不可用: {}", e);
+                return;
+            }
+        };
+        if let Err(e) = ancestors.insert(key, covering, 0) {
+            warn!("[EbpfBackend] extort_dir_ancestors insert failed: {}", e);
+        }
+    }
+
+    /// 目录型勒索：把规则目录的祖先链写入 extort_dir_ancestors。
+    /// 每个祖先的值是“覆盖它的规则位图”。同一祖先可能被多条规则覆盖，
+    /// 严格模式要求进程对所有覆盖规则都受信任，所以不能见到已有值就提前停。
+    /// masks 是本次下发的累积状态：按位 OR 合并，并用于清理去重。
+    fn seed_extort_ancestors(
+        &self,
+        root: &str,
+        index: u32,
+        masks: &mut std::collections::HashMap<DirKey, u32>,
+    ) {
+        use std::os::linux::fs::MetadataExt;
+        // 纯用户态上限，防止异常路径；正常业务层级远小于此。
+        const MAX_DEPTH: usize = 32;
+        let bit = 1u32 << index; // index < MAX_EXTORT_RULES(32)，调用方保证
+        let mut cur = match std::path::Path::new(root).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => return,
+        };
+        for _ in 0..MAX_DEPTH {
+            if let Ok(md) = std::fs::metadata(&cur) {
+                if md.is_dir() {
+                    let key = DirKey {
+                        dev: md.st_dev(),
+                        inode: md.st_ino(),
+                    };
+                    let first = !masks.contains_key(&key);
+                    let mask = masks.entry(key).or_insert(0);
+                    *mask |= bit;
+                    let merged = *mask;
+                    self.write_extort_ancestor_bpf(key, merged);
+                    if first {
+                        self.active_extort_ancestor_keys.lock().unwrap().push(key);
+                    }
+                }
+            }
+            // 先取到 owned 父路径再赋值，避免在借用 cur 的同时改写 cur。
+            let parent = match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => break,
+            };
+            cur = parent;
+        }
+    }
+
     fn write_extort_trust_bpf(&self, key: ExtortProcKey, mask: u32) {
         let mut loader = match self.loader.lock() {
             Ok(l) => l,
@@ -4148,6 +4322,9 @@ impl EbpfBackend {
         let mut dir_budget = MAX_EXTORT_RULES as usize - rules.len().min(MAX_EXTORT_RULES as usize);
         let mut expand_budget = 900usize;
         let mut dir_written = 0usize;
+        // 本次下发的祖先覆盖位图累积状态（按位 OR，并用于清理去重）。
+        let mut ancestor_masks: std::collections::HashMap<DirKey, u32> =
+            std::collections::HashMap::new();
         for (i, rule) in dir_rules.iter().enumerate() {
             if dir_budget == 0 {
                 break;
@@ -4157,6 +4334,7 @@ impl EbpfBackend {
                 break;
             }
             self.expand_extort_dir(&rule.path, idx, &mut expand_budget);
+            self.seed_extort_ancestors(&rule.path, idx, &mut ancestor_masks);
             if let Some(rid) = rule.rule_id {
                 rule_id_to_idx.insert(rid, idx);
             }
@@ -4262,6 +4440,9 @@ impl EbpfBackend {
         let mut expand_budget = 900usize.saturating_sub(entries.len());
         let mut expanded = 0usize;
         let mut file_count = 0usize;
+        // 本次下发的祖先聚合守卫累积状态（逐条策略合并，并用于清理去重）。
+        let mut ancestor_guards: std::collections::HashMap<DirKey, AncestorGuard> =
+            std::collections::HashMap::new();
         for entry in &entries {
             let is_file = std::fs::metadata(&entry.path)
                 .map(|m| m.is_file())
@@ -4303,6 +4484,7 @@ impl EbpfBackend {
                 continue;
             }
             self.write_dir_policy_bpf(entry.key, entry.policy);
+            self.seed_tamper_ancestors(&entry.path, entry.policy, &mut ancestor_guards);
             self.cache_dir_path(entry.key.dev, entry.key.inode, &entry.path);
             if entry.policy.recursive != 0 && !entry.path.is_empty() {
                 let before = expand_budget;
