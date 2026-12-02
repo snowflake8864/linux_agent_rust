@@ -56,6 +56,46 @@ pub trait StartVirusScanGrpcService {
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
 }
 
+/// 运维控制服务：通过 gRPC 请求 Agent 正常退出。
+/// 调用需要口令校验；退出复用 main 的 SIGTERM 优雅流程。
+pub struct DaemonControlServiceImpl;
+
+#[tonic::async_trait]
+impl grpc_gateway::daemon_control::daemon_control_service_server::DaemonControlService
+    for DaemonControlServiceImpl
+{
+    async fn shutdown(
+        &self,
+        request: tonic::Request<grpc_gateway::daemon_control::ShutdownRequest>,
+    ) -> Result<tonic::Response<grpc_gateway::common::SimpleResponse>, tonic::Status> {
+        let peer = request
+            .remote_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let password = request.into_inner().password;
+        if !common::self_protect::verify(&password) {
+            log_warn!("[gRPC] Shutdown 口令校验失败, peer={}", peer);
+            // 口令空间很小（每天一个固定值），失败后稍作延迟，抬高远程枚举成本。
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Err(tonic::Status::unauthenticated("口令错误"));
+        }
+
+        log_info!("[gRPC] Shutdown 口令校验通过, peer={}, 300ms 后发送 SIGTERM 退出", peer);
+        tokio::spawn(async {
+            // 等响应写回客户端后再退出，避免客户端只看连接被断开。
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+        });
+
+        Ok(tonic::Response::new(grpc_gateway::common::SimpleResponse {
+            success: true,
+            message: "shutting down".to_string(),
+        }))
+    }
+}
+
 pub struct VirusScanServiceImpl;
 
 impl VirusScanServiceImpl {
@@ -192,6 +232,8 @@ impl StartVirusScanGrpcService for BootManager {
                 .http2_keepalive_timeout(Some(Duration::from_secs(15)))
                 .add_service(grpc_gateway::alert::alert_service_server::AlertServiceServer::new(
                     AlertServiceImpl { data_hub: data_hub.clone() }))
+                .add_service(grpc_gateway::daemon_control::daemon_control_service_server::DaemonControlServiceServer::new(
+                    DaemonControlServiceImpl))
                 .add_service(grpc_gateway::backend::backend_service_server::BackendServiceServer::new(
                     BackendServiceImpl { data_hub: data_hub.clone() }))
                 .add_service(grpc_gateway::policy_watch::policy_watch_service_server::PolicyWatchServiceServer::new(
