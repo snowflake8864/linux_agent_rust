@@ -468,6 +468,7 @@ dependencies = [
  "arc-swap",
  "config",
  "configparser",
+ "libc",
  "log 0.4.29",
  "pattern",
  "tokio",

@@ -5,6 +5,7 @@ use pattern::pattern_rules_mgr;
 pub mod manager;
 pub mod backend;
 pub mod exec_scan;
+pub mod self_protect;
 
 #[derive(Debug, Default, Clone)]
 pub struct NetClient {

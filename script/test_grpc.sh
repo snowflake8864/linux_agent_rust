@@ -11,6 +11,7 @@
 #   ./test_grpc.sh stream        # 测试流式接口 (17, 18, s1-s6, vf, vr)
 #   ./test_grpc.sh full          # 测试全部接口（读写+流）
 #   ./test_grpc.sh listen [秒]   # 监听告警流
+#   ./test_grpc.sh stop [口令]   # 通过 gRPC 让 MagicArmor_0 正常退出
 # ============================================================================
 
 GRPC_ADDR="${GRPC_ADDR:-127.0.0.1:50051}"
@@ -43,6 +44,49 @@ check_online_status() {
         fi
     fi
     return 2  # 无法判断
+}
+
+# 通过 gRPC 请求 Agent 正常退出：daemon_control.DaemonControlService/Shutdown。
+# 调用需要口令；口令经 stdin 传给 grpcurl，不出现在 ps 里。
+stop_agent() {
+    local pass="${1:-}"
+    if [ -z "$pass" ]; then
+        if [ -t 0 ]; then
+            read -r -s -p "输入口令: " pass
+            echo
+        else
+            echo -e "${RED}缺少口令${NC}"
+            echo "用法: $0 stop <口令>"
+            return 1
+        fi
+    fi
+    # 口令只允许数字/字母/空格/下划线/短横线，避免拼 JSON 时转义问题
+    if [[ ! "$pass" =~ ^[A-Za-z0-9\ _-]+$ ]]; then
+        echo -e "${RED}口令包含不支持的字符${NC}"
+        return 1
+    fi
+    echo -e "${CYAN}通过 gRPC 请求 Agent 退出 (${GRPC_ADDR})...${NC}"
+    local output
+    if ! output=$(printf '{"password":"%s"}' "$pass" | grpcurl -plaintext \
+        -import-path "$PROTO_DIR" \
+        -proto common.proto -proto daemon_control.proto \
+        -d @ -connect-timeout 2 -max-time 5 \
+        "$GRPC_ADDR" daemon_control.DaemonControlService/Shutdown 2>&1); then
+        echo -e "${RED}Shutdown 调用失败（口令错误或服务不可达）${NC}"
+        echo "$output"
+        return 1
+    fi
+    echo "$output"
+    echo -e "${CYAN}等待进程退出...${NC}"
+    local i
+    for i in $(seq 1 20); do
+        if ! pgrep -f '[M]agicArmor_0' >/dev/null 2>&1; then
+            echo -e "${GREEN}Agent 已退出${NC}"
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo -e "${YELLOW}10 秒内未检测到进程退出（若进程名不是 MagicArmor_0，请手动确认）${NC}"
 }
 
 show_test_help() {
@@ -1383,6 +1427,7 @@ show_menu() {
     echo -e "${CYAN}║${NC}  ${YELLOW}stream${NC} 测试全部流式接口 (17, 18, s1-s6, vf, vr)        ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  ${YELLOW}full${NC}   测试全部接口（读写+流）                          ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  ${YELLOW}listen [秒]${NC} 监听告警流（默认300秒，Ctrl+C停止）         ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${YELLOW}stop${NC}   通过 gRPC 让 MagicArmor_0 退出（需口令）             ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  q    退出                                              ${CYAN}║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════╝${NC}"
     echo ""
@@ -1632,6 +1677,7 @@ case "${1:-menu}" in
                     echo "  stream 测试全部流式 (17, 18, s1-s6, vf, vr)"
                     echo "  full   测试全部 (读写+流)"
                     echo "  listen [秒]  监听告警流"
+                    echo "  stop [口令]  通过 gRPC 让 MagicArmor_0 正常退出"
                     echo "  ?|h    显示此帮助    q    退出"
                     echo "  stat   快速查看在线状态"
                     echo ""
@@ -1647,6 +1693,7 @@ case "${1:-menu}" in
                     echo "        w8  {\"name\":\"my_backup\"}"
                     echo ""
                     ;;
+                stop) stop_agent ;;
                 q|Q|quit|exit) echo "退出"; break ;;
                 stat)
                     check_online_status
@@ -1717,6 +1764,7 @@ case "${1:-menu}" in
         echo "    all/write/stream/full  批量测试"
         echo "    stat            快速查看 Agent 在线状态"
         echo "    listen [秒]     监听告警流"
+        echo "    stop [口令]     通过 gRPC 让 MagicArmor_0 正常退出"
         echo "    <编号> ?        查看单个接口的详细说明"
         echo "    ?|h             显示菜单"
         echo "    q               退出"
@@ -1742,6 +1790,7 @@ case "${1:-menu}" in
         echo "  $0 stream        测试流式接口 (17, 18, s1-s6, vf, vr)"
         echo "  $0 full          测试全部接口（读写+流）"
         echo "  $0 listen [秒]   监听告警流（默认300秒）"
+        echo "  $0 stop [口令]   通过 gRPC 让 MagicArmor_0 正常退出"
         echo ""
         echo "── 写接口说明 ──"
         echo "  w1-w17 测试仅在 Agent ${RED}在线${NC}时验证 PERMISSION_DENIED 拒绝。"
@@ -1772,6 +1821,7 @@ case "${1:-menu}" in
     vr) test_virus_recursion; print_result ;;
     34) test_34; print_result ;;
     35|bpf) show_bpf_policies "${2:-all}" ;;
+    stop) stop_agent "${2:-}" ;;
     32) if [ -n "$2" ]; then
             grpc_call "进程规则查询(自定义)" proc_diag.proto proc_diag.ProcDiagService QueryProcessRule "$2"
         else
