@@ -338,7 +338,9 @@ async fn main() -> std::io::Result<()> {
     }
 
     // 创建通信通道
-    let (file_audit_log_tx, file_audit_log_rx) = mpsc::channel::<AuditLogInfo>(4096);
+    // 文件审计通道：4096 在压测/告警风暴下容易被 try_send 填满（no available capacity），
+    // 提高到 16384，降低突发场景下的告警丢弃概率。
+    let (file_audit_log_tx, file_audit_log_rx) = mpsc::channel::<AuditLogInfo>(16384);
     reporter::set_audit_log_tx(file_audit_log_tx.clone());
     let (auto_process_tx, auto_process_rx) = mpsc::channel::<AuditProcess>(4096);
     reporter::set_auto_process_tx(auto_process_tx.clone());
