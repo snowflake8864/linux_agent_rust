@@ -79,6 +79,29 @@ struct {
     __type(value, struct dir_policy);
 } dir_policies SEC(".maps");
 
+// 动态继承表：vfs_mkdir kprobe/kretprobe 在受保护目录下新建子目录时写入，
+// 让新建目录的直接父目录查找也能命中策略。策略刷新时由用户态清空。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 512);
+    __type(key, struct dir_key);
+    __type(value, struct dir_policy);
+} dir_policies_dynamic SEC(".maps");
+
+// vfs_mkdir 入口参数暂存：kprobe 在入口读 dir/dentry，kretprobe 在返回时取用。
+// kretprobe 的 pt_regs 中参数寄存器已被函数体改写，不能直接 PT_REGS_PARM*。
+struct vfs_mkdir_args {
+    __u64 dentry;
+    __u64 dev;
+    __u64 inode;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u64);
+    __type(value, struct vfs_mkdir_args);
+} vfs_mkdir_args SEC(".maps");
+
 // 祖先目录的聚合守卫：覆盖该祖先的所有目录策略合并后的结果。
 // 严格语义：只有对每条“要求阻断 rename”的覆盖策略都受信任，进程才被放行。
 // block_inherit 表示该策略 mode=0（跟随全局模式），运行时再结合 global_modes 求值。
@@ -212,6 +235,14 @@ struct {
     __type(key, struct dir_key);
     __type(value, __u32);
 } extort_dirs SEC(".maps");
+
+// 目录型勒索的动态继承表（与 dir_policies_dynamic 同理）。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, struct dir_key);
+    __type(value, __u32);
+} extort_dirs_dynamic SEC(".maps");
 
 // 目录型规则路径的祖先目录 inode → 覆盖该祖先的规则位图（1u32 << 规则位号）。
 // 由用户态下发策略时按路径向上 stat 播种，仅 rename 目标为目录时查，
@@ -822,6 +853,7 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         pk.dev = parent_dev;
         pk.inode = parent_ino;
         __u32 *v = bpf_map_lookup_elem(&extort_dirs, &pk);
+        if (!v) v = bpf_map_lookup_elem(&extort_dirs_dynamic, &pk);
         if (v) { idx = *v; matched = 1; }
     }
     if (!matched && inode) {
@@ -830,6 +862,7 @@ static __noinline int extort_check_impl(struct path_buffer *scratch, struct dent
         tk.dev = kernel_dev_to_user(tkdev);
         tk.inode = BPF_CORE_READ(inode, i_ino);
         __u32 *v = bpf_map_lookup_elem(&extort_dirs, &tk);
+        if (!v) v = bpf_map_lookup_elem(&extort_dirs_dynamic, &tk);
         if (v) { idx = *v; matched = 1; }
     }
     if (!matched && inode && op_type == OP_RENAME) {
@@ -886,6 +919,7 @@ static __always_inline struct dir_policy *rename_lookup_policy(
     key.dev = kernel_dev_to_user(kdev);
     key.inode = BPF_CORE_READ(dir, i_ino);
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &key);
     if (!policy) return 0;
     if (!(policy->ops_mask & OP_RENAME)) return 0;
     if (!is_dir) {
@@ -893,6 +927,104 @@ static __always_inline struct dir_policy *rename_lookup_policy(
         if (!check_suffix(filename, policy)) return 0;
     }
     return policy;
+}
+
+// ===== vfs_mkdir：新目录继承父目录的受保护状态 =====
+// kretprobe 返回时 pt_regs 的参数寄存器已被函数体改写，不能直接用
+// PT_REGS_PARM* 取 dir/dentry；入口 kprobe 先按 tid 暂存，返回 kretprobe 再取用。
+static __always_inline void *vfs_mkdir_parm2(struct pt_regs *ctx) {
+#if defined(__TARGET_ARCH_arm64)
+    struct arm64_user_pt_regs {
+        __u64 regs[31];
+        __u64 sp;
+        __u64 pc;
+        __u64 pstate;
+    };
+    return (void *)((struct arm64_user_pt_regs *)ctx)->regs[1];
+#else
+    return (void *)PT_REGS_PARM2(ctx);
+#endif
+}
+
+static __always_inline void *vfs_mkdir_parm3(struct pt_regs *ctx) {
+#if defined(__TARGET_ARCH_arm64)
+    struct arm64_user_pt_regs {
+        __u64 regs[31];
+        __u64 sp;
+        __u64 pc;
+        __u64 pstate;
+    };
+    return (void *)((struct arm64_user_pt_regs *)ctx)->regs[2];
+#else
+    return (void *)PT_REGS_PARM3(ctx);
+#endif
+}
+
+SEC("kprobe/vfs_mkdir")
+int trace_vfs_mkdir_entry(struct pt_regs *ctx) {
+    struct inode *dir = (struct inode *)vfs_mkdir_parm2(ctx);
+    struct dentry *dentry = (struct dentry *)vfs_mkdir_parm3(ctx);
+    if (!dir || !dentry) return 0;
+
+    struct vfs_mkdir_args args = {};
+    args.dentry = (__u64)dentry;
+    args.dev = kernel_dev_to_user(BPF_CORE_READ(dir, i_sb, s_dev));
+    args.inode = BPF_CORE_READ(dir, i_ino);
+    __u64 tid = bpf_get_current_pid_tgid();
+    bpf_map_update_elem(&vfs_mkdir_args, &tid, &args, BPF_ANY);
+    return 0;
+}
+
+SEC("kretprobe/vfs_mkdir")
+int enforce_vfs_mkdir(struct pt_regs *ctx) {
+#if defined(__TARGET_ARCH_arm64)
+    struct arm64_user_pt_regs {
+        __u64 regs[31];
+        __u64 sp;
+        __u64 pc;
+        __u64 pstate;
+    };
+    long ret = (long)((struct arm64_user_pt_regs *)ctx)->regs[0];
+#else
+    long ret = (long)PT_REGS_RC(ctx);
+#endif
+    if (ret != 0) return 0;
+
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct vfs_mkdir_args *found = bpf_map_lookup_elem(&vfs_mkdir_args, &tid);
+    if (!found) return 0;
+    struct dentry *dentry = (struct dentry *)found->dentry;
+    if (!dentry) return 0;
+    // mkdir 成功后文件系统已实例化子目录 inode。
+    struct inode *child = BPF_CORE_READ(dentry, d_inode);
+    if (!child) return 0;
+    if (is_agent_process()) return 0;
+    if (is_trusted_path(dentry)) return 0;
+
+    struct dir_key parent_key = { .dev = found->dev, .inode = found->inode };
+    struct dir_key child_key = {
+        .dev = kernel_dev_to_user(BPF_CORE_READ(child, i_sb, s_dev)),
+        .inode = BPF_CORE_READ(child, i_ino),
+    };
+    if (child_key.inode == 0) return 0;
+
+    // 防篡改：只有继承策略（recursive）才向子目录传播；静态表优先，其次动态表。
+    // 直接把 map value 作为 update 的源，避免 100+ 字节的栈拷贝。
+    struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &parent_key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &parent_key);
+    if (policy && policy->recursive) {
+        bpf_map_update_elem(&dir_policies_dynamic, &child_key, policy, BPF_ANY);
+    }
+
+    // 目录型勒索：继承规则索引。
+    __u32 *idx = bpf_map_lookup_elem(&extort_dirs, &parent_key);
+    if (!idx) idx = bpf_map_lookup_elem(&extort_dirs_dynamic, &parent_key);
+    if (idx) {
+        __u32 rule = *idx;
+        bpf_map_update_elem(&extort_dirs_dynamic, &child_key, &rule, BPF_ANY);
+    }
+    bpf_map_delete_elem(&vfs_mkdir_args, &tid);
+    return 0;
 }
 
 // ===== LSM Hooks =====
@@ -991,6 +1123,7 @@ int BPF_PROG(enforce_file_open, struct file *file) {
     }
 
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &key);
     if (!policy) return 0;
     if (!(policy->ops_mask & op_type)) return 0;
     if (is_tamper_trusted(policy)) return 0;
@@ -1079,6 +1212,7 @@ int BPF_PROG(enforce_inode_create, struct inode *dir, struct dentry *dentry, umo
     parent_key.inode = BPF_CORE_READ(dir, i_ino);
 
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &parent_key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &parent_key);
     if (!policy) {
         return 0;
     }
@@ -1173,6 +1307,7 @@ int BPF_PROG(enforce_inode_unlink, struct inode *dir, struct dentry *dentry) {
     key.inode = BPF_CORE_READ(dir, i_ino);
 
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &key);
     if (!policy) return 0;
     
     if (!(policy->ops_mask & OP_DELETE)) return 0;
@@ -1400,6 +1535,7 @@ int BPF_PROG(enforce_inode_mkdir, struct inode *dir, struct dentry *dentry, umod
         ek.dev = parent_dev;
         ek.inode = parent_ino;
         __u32 *ev = bpf_map_lookup_elem(&extort_dirs, &ek);
+        if (!ev) ev = bpf_map_lookup_elem(&extort_dirs_dynamic, &ek);
         if (ev && !is_extort_trusted(*ev)) {
             __u8 eprotect = extort_protect_mode();
             send_monitor_event_nocwd(scratch, EVENT_EXTORT, filename, eprotect ? 1 : 0,
@@ -1420,6 +1556,7 @@ int BPF_PROG(enforce_inode_mkdir, struct inode *dir, struct dentry *dentry, umod
     parent_key.inode = BPF_CORE_READ(dir, i_ino);
 
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &parent_key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &parent_key);
     if (!policy) return 0;
     if (!(policy->ops_mask & OP_CREATE)) return 0;
     if (is_tamper_trusted(policy)) return 0;
@@ -1499,6 +1636,7 @@ int BPF_PROG(enforce_inode_rmdir, struct inode *dir, struct dentry *dentry) {
     key.inode = BPF_CORE_READ(dir, i_ino);
 
     struct dir_policy *policy = bpf_map_lookup_elem(&dir_policies, &key);
+    if (!policy) policy = bpf_map_lookup_elem(&dir_policies_dynamic, &key);
     if (!policy) return 0;
     if (!(policy->ops_mask & OP_DELETE)) return 0;
     if (is_tamper_trusted(policy)) return 0;
