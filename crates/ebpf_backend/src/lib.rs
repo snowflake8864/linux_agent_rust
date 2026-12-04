@@ -3240,8 +3240,39 @@ impl EbpfBackend {
 
     // ── DPI → dir_policies BPF map ──
 
+    /// 清空 BPF 侧由 vfs_mkdir 动态写入的继承表。
+    /// 这些 key 不在 active_dir_keys 名单里，策略刷新时必须单独清空。
+    fn clear_dynamic_dir_policies_bpf(&self) {
+        let mut loader = match self.loader.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let bpf = match loader.file_bpf_mut() {
+            Some(b) => b,
+            None => return,
+        };
+        if let Some(map) = bpf.map_mut("dir_policies_dynamic") {
+            if let Ok(mut dirs) = AyaHashMap::<_, DirKey, DirPolicy>::try_from(map) {
+                let keys: Vec<DirKey> = dirs.keys().flatten().collect();
+                for key in keys {
+                    let _ = dirs.remove(&key);
+                }
+            }
+        }
+        if let Some(map) = bpf.map_mut("extort_dirs_dynamic") {
+            if let Ok(mut dirs) = AyaHashMap::<_, DirKey, u32>::try_from(map) {
+                let keys: Vec<DirKey> = dirs.keys().flatten().collect();
+                for key in keys {
+                    let _ = dirs.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Remove all entries from the dir_policies BPF map.
     fn clear_dir_policies_bpf(&self) {
+        // 动态表不在 active_* 名单里，先无条件清理。
+        self.clear_dynamic_dir_policies_bpf();
         let dir_keys = std::mem::take(&mut *self.active_dir_keys.lock().unwrap());
         let dir_ancestor_keys =
             std::mem::take(&mut *self.active_dir_ancestor_keys.lock().unwrap());

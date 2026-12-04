@@ -199,14 +199,26 @@ impl ModularLoader {
             warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_mkdir");
         }
 
-        if let Some(prog) = bpf.program_mut("enforce_vfs_mkdir") {
-            info!("[EbpfBackend] 🔌 加载 kprobe: vfs_mkdir...");
-            let kprobe: &mut KProbe = prog.try_into()?;
-            kprobe.load()?;
-            kprobe.attach("vfs_mkdir", 0)?;
-            info!("[EbpfBackend] ✅ KProbe attached: vfs_mkdir");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_vfs_mkdir");
+        // vfs_mkdir 新目录继承：入口 kprobe 暂存参数，返回 kretprobe 完成继承。
+        // 挂载失败（lockdown/符号缺失/校验失败）不应拖垮整个文件管控后端。
+        for prog_name in ["trace_vfs_mkdir_entry", "enforce_vfs_mkdir"] {
+            if let Some(prog) = bpf.program_mut(prog_name) {
+                let result = (|| -> anyhow::Result<()> {
+                    let kprobe: &mut KProbe = prog.try_into()?;
+                    kprobe.load()?;
+                    kprobe.attach("vfs_mkdir", 0)?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => info!("[EbpfBackend] ✅ KProbe attached: vfs_mkdir ({})", prog_name),
+                    Err(e) => warn!(
+                        "[EbpfBackend] ⚠ kprobe {} 挂载失败（非致命，新目录继承降级）: {}",
+                        prog_name, e
+                    ),
+                }
+            } else {
+                warn!("[EbpfBackend] ⚠ 未找到程序: {}", prog_name);
+            }
         }
 
         Ok(())
