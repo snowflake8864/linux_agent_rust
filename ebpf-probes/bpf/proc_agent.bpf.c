@@ -133,6 +133,7 @@ struct {
 // ===== Constants =====
 #define EVENT_PROC 2
 #define EVENT_PROC_UNKNOWN 3  // 不明进程
+#define EVENT_SELF_PROTECT_KILL 4  // 自保：外部进程试图杀死受保护进程
 // Mode constants (match Rust: mode.as_u8() + 1)
 // Rust: Monitor=0, Protect=1 -> +1 -> Monitor=1, Protect=2
 #define MODE_MONITOR 1
@@ -161,6 +162,9 @@ struct unified_event {
     __u8 blocked;
     char comm[16];
     char path[128];
+    // 当前进程可执行文件的 (dev,inode)，用户态据此查进程 MD5（对齐驱动 proc_hash）。
+    __u32 exe_dev;
+    __u64 exe_ino;
 };
 
 // ===== Helper Functions =====
@@ -178,6 +182,8 @@ static __always_inline __u64 bprm_prefix_hash(struct linux_binprm *bprm) {
     return h;
 }
 
+static __always_inline __u64 kernel_dev_to_user(dev_t kdev);
+
 static __always_inline void send_monitor_event(__u8 type, __u8 is_overlay, const char *path,
                                                __u8 blocked, __u64 dev, __u64 inode) {
     struct unified_event *e = bpf_ringbuf_reserve(&event_ringbuf, sizeof(*e), 0);
@@ -191,6 +197,20 @@ static __always_inline void send_monitor_event(__u8 type, __u8 is_overlay, const
     e->pid = bpf_get_current_pid_tgid() >> 32;
     e->uid = bpf_get_current_uid_gid();
     e->blocked = blocked;
+
+    // 与 file_agent 一致：带出当前进程 exe 的 (dev,inode)，供用户态查进程 MD5。
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (task) {
+        struct file *exe = BPF_CORE_READ(task, mm, exe_file);
+        if (exe) {
+            struct inode *inode = BPF_CORE_READ(exe, f_inode);
+            if (inode) {
+                dev_t kdev = BPF_CORE_READ(inode, i_sb, s_dev);
+                e->exe_dev = (__u32)kernel_dev_to_user(kdev);
+                e->exe_ino = BPF_CORE_READ(inode, i_ino);
+            }
+        }
+    }
 
     if (path) {
         bpf_probe_read_kernel_str(e->path, sizeof(e->path), path);
@@ -335,6 +355,12 @@ int BPF_PROG(enforce_task_kill, struct task_struct *p, struct kernel_siginfo *in
 
     if (is_protected_pid(target_tgid)) {
         //bpf_printk("[PROC] task_kill BLOCKED: sig=%d target_tgid=%u", sig, target_tgid);
+        // 上报自保告警：path=被保护进程 comm，dev=信号编号，inode=目标 tgid。
+        char target_comm[16] = {};
+        BPF_CORE_READ_INTO(&target_comm, p, comm);
+        target_comm[15] = '\0';
+        send_monitor_event(EVENT_SELF_PROTECT_KILL, 0, target_comm, 1,
+                           (__u64)sig, (__u64)target_tgid);
         return -EPERM;
     }
 

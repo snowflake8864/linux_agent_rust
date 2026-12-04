@@ -244,12 +244,15 @@ pub struct UnifiedEvent {
     pub blocked: u8,
     pub comm: [u8; 16],
     pub path: [u8; 128],
+    /// 当前进程 exe 的 dev / inode，用于查进程 MD5
+    pub exe_dev: u32,
+    pub exe_ino: u64,
 }
 
 unsafe impl aya::Pod for UnifiedEvent {}
 
-/// Size of proc UnifiedEvent in eBPF = 192 bytes
-pub const UNIFIED_EVENT_SIZE: usize = 192;
+/// Size of proc UnifiedEvent in eBPF = 200 bytes
+pub const UNIFIED_EVENT_SIZE: usize = 200;
 
 const _: () = assert!(std::mem::size_of::<UnifiedEvent>() == UNIFIED_EVENT_SIZE);
 
@@ -457,6 +460,9 @@ pub const OP_RENAME: u8 = 32;
 pub const EVENT_FILE: u8 = 1;
 pub const EVENT_SELF_PROTECT: u8 = 4;
 pub const EVENT_EXTORT: u8 = 5;
+
+// 进程事件 event_type（匹配 proc_agent.bpf.c）
+pub const EVENT_SELF_PROTECT_KILL: u8 = 4;
 
 impl Default for PktModValue {
     fn default() -> Self {
