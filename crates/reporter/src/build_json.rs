@@ -73,6 +73,24 @@ pub fn build_alert_log_json(log_info: &[FileAuditLogInfo], str_json: &mut String
 
 pub fn build_alert_log_json(log_info: &[AuditLogInfo], str_json: &mut String) -> Result<(), String> {
     #[derive(Serialize)]
+    struct SelfProtectEntry {
+        level: u32,
+        time: u64,
+        #[serde(rename = "type")]
+        n_type: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc_dir: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc_hash: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc_param: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_dir: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_dir: Option<String>,
+    }
+
+    #[derive(Serialize)]
     struct LogEntry {
         level: u32,
         time: u64,
@@ -97,21 +115,44 @@ pub fn build_alert_log_json(log_info: &[AuditLogInfo], str_json: &mut String) ->
         p_param: Option<String>,
     }
 
-    let entries: Vec<LogEntry> = log_info
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum AlertEntry {
+        SelfProtect(SelfProtectEntry),
+        Normal(LogEntry),
+    }
+
+    // 自保告警（4700~4731）用驱动模式同款字段，保证服务端看到的数据形式一致。
+    let entries: Vec<AlertEntry> = log_info
         .iter()
-        .map(|log| LogEntry {
-            level: log.n_level,
-            time: log.n_time,
-            n_type: log.n_type,
-            dir: log.file_path.clone(),
-            hash: log.md5.clone(),
-            rename_dir: log.rename_dir.clone(),
-            notice_remark: log.notice_remark.clone(),
-            exception_process: log.exception_process.clone(),
-            peripheral_name: log.peripheral_name.clone(),
-            peripheral_remark: log.peripheral_remark.clone(),
-            peripheral_eid: log.peripheral_eid.clone(),
-            p_param: log.p_param.clone().or(log.file_path.clone()),
+        .map(|log| {
+            if (4700..=4731).contains(&log.n_type) {
+                AlertEntry::SelfProtect(SelfProtectEntry {
+                    level: log.n_level,
+                    time: log.n_time,
+                    n_type: log.n_type,
+                    proc_dir: log.exception_process.clone(),
+                    proc_hash: log.md5.clone(),
+                    proc_param: None,
+                    file_dir: log.file_path.clone(),
+                    target_dir: None,
+                })
+            } else {
+                AlertEntry::Normal(LogEntry {
+                    level: log.n_level,
+                    time: log.n_time,
+                    n_type: log.n_type,
+                    dir: log.file_path.clone(),
+                    hash: log.md5.clone(),
+                    rename_dir: log.rename_dir.clone(),
+                    notice_remark: log.notice_remark.clone(),
+                    exception_process: log.exception_process.clone(),
+                    peripheral_name: log.peripheral_name.clone(),
+                    peripheral_remark: log.peripheral_remark.clone(),
+                    peripheral_eid: log.peripheral_eid.clone(),
+                    p_param: log.p_param.clone().or(log.file_path.clone()),
+                })
+            }
         })
         .collect();
 

@@ -1716,6 +1716,16 @@ impl EbpfBackend {
                     );
                     match Self::parse_event(data) {
                         Some((event, path, comm)) => {
+                            if event.event_type == EVENT_SELF_PROTECT_KILL {
+                                let proc_md5 = backend.lookup_alert_proc_md5(
+                                    event.exe_dev as u64, event.exe_ino, event.pid,
+                                );
+                                backend.report_self_protect_kill_event(
+                                    &path, &comm, event.pid, event.uid, event.dev, event.inode,
+                                    proc_md5.as_deref(),
+                                );
+                                continue;
+                            }
                             let is_black = event.event_type == 2; // EVENT_PROC
                             log::info!("[EbpfBackend] 📨 事件解析: type={} overlay={} blocked={} pid={} uid={} dev={} inode={} cgid={} path={} comm={}",
                                 event.event_type, event.is_overlay, event.blocked, event.pid, event.uid, event.dev, event.inode, event.cgid, path, comm);
@@ -1798,6 +1808,7 @@ impl EbpfBackend {
                 for data in &items {
                     if let Some((event, path, comm)) = Self::parse_file_event(data) {
                         let path = backend.resolve_event_full_path(event, &path);
+                        let proc_md5 = backend.resolve_event_proc_md5(event);
                         if event.event_type == EVENT_SELF_PROTECT {
                             backend.report_self_protect_event(
                                 &path,
@@ -1805,10 +1816,10 @@ impl EbpfBackend {
                                 event.pid,
                                 event.uid,
                                 event.op_type,
+                                proc_md5.as_deref(),
                             );
                             continue;
                         }
-                        let proc_md5 = backend.resolve_event_proc_md5(event);
                         if event.event_type == EVENT_EXTORT {
                             // 对齐驱动 LESOU：protect→3201/n_level=3，monitor→3202/n_level=2
                             let blocked = event.blocked == 1;
@@ -3728,18 +3739,24 @@ impl EbpfBackend {
 
     /// 文件事件上报使用“操作进程”的 MD5（不是被操作文件的 MD5）。
     fn resolve_event_proc_md5(&self, event: &FileEvent) -> Option<String> {
-        if event.exe_ino != 0 {
+        self.lookup_alert_proc_md5(event.exe_dev as u64, event.exe_ino, event.pid)
+    }
+
+    /// 由 BPF 带出的进程 exe (dev,inode) 查 MD5；失败时回退 /proc/<pid>/exe。
+    /// 文件事件与进程事件（含自保防杀）共用。
+    fn lookup_alert_proc_md5(&self, dev: u64, inode: u64, pid: u32) -> Option<String> {
+        if inode != 0 {
             if let Ok(map) = self.inode_md5_map.read() {
-                if let Some(rec) = map.get(&(event.exe_dev as u64, event.exe_ino)) {
+                if let Some(rec) = map.get(&(dev, inode)) {
                     let md5 = rec.md5.clone();
                     drop(map);
-                    self.apply_pending_trust(event.exe_dev as u64, event.exe_ino, &md5);
+                    self.apply_pending_trust(dev, inode, &md5);
                     return Some(md5);
                 }
             }
         }
-        if event.pid > 0 {
-            if let Ok(p) = std::fs::read_link(format!("/proc/{}/exe", event.pid)) {
+        if pid > 0 {
+            if let Ok(p) = std::fs::read_link(format!("/proc/{}/exe", pid)) {
                 let mut path = p.to_string_lossy().into_owned();
                 if let Some(stripped) = path.strip_suffix(" (deleted)") {
                     path = stripped.to_string();
@@ -5600,16 +5617,91 @@ impl EbpfBackend {
         self.scan_container_overlays_impl(false)
     }
 
+    /// 由进程 MD5 反查其可执行文件全路径（对齐驱动 proc_dir），查不到返回 None。
+    fn proc_path_from_md5(&self, md5: Option<&str>) -> Option<String> {
+        let entries = self.md5_entries(md5?)?;
+        entries
+            .iter()
+            .find(|e| Self::md5_entry_valid(e))
+            .map(|e| e.path.clone())
+    }
+
+    /// 自保防杀告警：外部进程试图 kill 受保护进程。
+    /// n_type=4710（TypeSelfProtectProcessKill），与驱动模式一致。
+    /// BPF 事件里 dev=信号编号、inode=目标 tgid、path=目标进程 comm、comm/pid/uid=发起方。
+    fn report_self_protect_kill_event(
+        &self,
+        target: &str,
+        comm: &str,
+        pid: u32,
+        uid: u32,
+        sig: u64,
+        target_tgid: u64,
+        proc_md5: Option<&str>,
+    ) {
+        let proc_dir = self.proc_path_from_md5(proc_md5);
+        let log = reporter::AuditLogInfo {
+            file_path: Some(target.to_string()),
+            md5: proc_md5.map(|s| s.to_string()),
+            n_type: 4710,
+            n_level: 3,
+            n_time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            rename_dir: None,
+            notice_remark: Some(format!(
+                "自保防杀: pid={} uid={} comm={} 尝试杀死受保护进程 {} (tgid={}, signal={})",
+                pid, uid, comm, target, target_tgid, sig
+            )),
+            exception_process: proc_dir.or_else(|| Some(comm.to_string())),
+            peripheral_name: None,
+            peripheral_remark: None,
+            peripheral_eid: None,
+            p_param: Some(target.to_string()),
+        };
+        log::warn!(
+            "[EbpfBackend] 🛡️ 自保防杀告警: target={} tgid={} signal={} pid={} comm={} proc_md5={:?} proc_dir={:?} n_type=4710",
+            target, target_tgid, sig, pid, comm, proc_md5, log.exception_process
+        );
+        reporter::broadcast_audit_log(&log);
+        reporter::send_to_http_upload(&log);
+    }
+
+    /// 自保告警类型：与驱动模式 TypeSelfProtect* 保持一致，不能复用防篡改目录的 210x。
+    /// 4700=新建文件, 4701=删除文件, 4702=修改文件, 4703=重命名文件, 4704=移动文件。
+    fn self_protect_alert_type(op: u8) -> u16 {
+        if op & OP_CREATE != 0 {
+            4700
+        } else if op & OP_DELETE != 0 {
+            4701
+        } else if op & OP_RENAME != 0 {
+            4703
+        } else if op & OP_MODIFY != 0 || op & OP_WRITE != 0 {
+            4702
+        } else {
+            4702 // 读类操作不单独告警，按修改处理
+        }
+    }
+
     /// 上报自保目录保护告警（/opt/osec 等自保目录被操作）。
     /// 自保事件仅在自保开关开启且命中保护目录时产生，固定 n_level=3（保护）。
     /// 复用现有 AuditLogInfo 上报链路（broadcast + HTTP /v1/alertupload）。
-    fn report_self_protect_event(&self, path: &str, comm: &str, pid: u32, uid: u32, op_type: u8) {
-        let type_idx = Self::op_type_to_idx(op_type);
-        let n_type = WARN_LOG_TYPE[1][1][type_idx]; // 目录保护 → 210x
-        let md5_hash = self.get_md5_cached(path);
+    /// md5 传进程 MD5（对齐驱动 proc_hash），不是被操作文件的 MD5。
+    fn report_self_protect_event(
+        &self,
+        path: &str,
+        comm: &str,
+        pid: u32,
+        uid: u32,
+        op_type: u8,
+        proc_md5: Option<&str>,
+    ) {
+        let n_type = Self::self_protect_alert_type(op_type);
+        let proc_dir = self.proc_path_from_md5(proc_md5);
         let log = reporter::AuditLogInfo {
             file_path: Some(path.to_string()),
-            md5: md5_hash,
+            md5: proc_md5.map(|s| s.to_string()),
             n_type,
             n_level: 3,
             n_time: std::time::SystemTime::now()
@@ -5621,19 +5713,15 @@ impl EbpfBackend {
                 "自保保护: pid={} uid={} op=0x{:02X}",
                 pid, uid, op_type
             )),
-            exception_process: Some(comm.to_string()),
+            exception_process: proc_dir.or_else(|| Some(comm.to_string())),
             peripheral_name: None,
             peripheral_remark: None,
             peripheral_eid: None,
             p_param: Some(path.to_string()),
         };
         log::warn!(
-            "[EbpfBackend] 🛡️ 自保目录命中: path={} comm={} pid={} op_type=0x{:02X} n_type={}",
-            path,
-            comm,
-            pid,
-            op_type,
-            n_type
+            "[EbpfBackend] 🛡️ 自保目录命中: path={} comm={} pid={} op_type=0x{:02X} proc_md5={:?} proc_dir={:?} n_type={}",
+            path, comm, pid, op_type, proc_md5, log.exception_process, n_type
         );
         reporter::broadcast_audit_log(&log);
         reporter::send_to_http_upload(&log);
