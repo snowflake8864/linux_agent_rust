@@ -809,6 +809,52 @@ static __noinline int deny_ret(int block) {
     return 0;
 }
 
+// 自保事件专用：从 dentry 向上收集父链，再自上而下拼出全路径。
+// LSM inode_* 钩子只有 inode/dentry，没有 struct file，无法用 bpf_d_path；
+// 且事件到用户态时进程可能已退出，/proc/<pid> 补全也会失败，必须在内核态生成。
+// 只在自保命中时调用，不在文件热路径上。
+static __noinline int self_protect_full_path(struct dentry *dentry, char *buf, __u32 buflen) {
+    if (!dentry || buflen < 4) return 0;
+    struct dentry *chain[8] = {};
+    __u32 n = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        chain[i] = dentry;
+        n++;
+        struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
+        if (!parent || parent == dentry) break;
+        dentry = parent;
+    }
+
+    // 每段最多拷贝 63 字节；len 为 u32，所有写操作前都做常量上界检查，
+    // 让 verifier 能证明 buf[pos] 落在缓冲区内。
+    const __u32 limit = buflen > 254 ? 254 : buflen;
+    __u32 pos = 0;
+    buf[0] = '/';
+    pos = 1;
+    #pragma unroll
+    for (int i = 7; i >= 0; i--) {
+        if ((__u32)i >= n) continue;
+        struct dentry *cur = chain[i];
+        // 根 dentry 的名字是 "/"，跳过，否则会出现 "//"。
+        if (cur == BPF_CORE_READ(cur, d_sb, s_root)) continue;
+        const unsigned char *name = BPF_CORE_READ(cur, d_name.name);
+        if (!name) continue;
+        if (pos >= limit - 2) break;
+        int ret = bpf_probe_read_kernel_str(buf + pos, 64, name);
+        if (ret <= 1) continue;
+        __u32 add = (__u32)ret - 1;
+        if (add > 63) add = 63;
+        if (pos + add >= limit - 1) break;
+        pos += add;
+        buf[pos] = '/';
+        pos++;
+    }
+    if (pos > 1 && buf[pos - 1] == '/') pos--;
+    buf[pos] = '\0';
+    return pos;
+}
+
 // 仅在确认命中规则、需要上报时才生成全路径，避免每次 file_open 都走 bpf_d_path。
 static __noinline int fill_full_path(struct path_buffer *scratch, struct file *file) {
     if (!file) return 0;
@@ -1076,7 +1122,9 @@ int BPF_PROG(enforce_file_open, struct file *file) {
     if (op_type & OP_WRITE) {
         if (is_self_protect_violation(dentry, filename)) {
             // bpf_printk("file_open: SELF_PROTECT BLOCK filename=%s", filename);
-            send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, op_type, 0, 0);
+            self_protect_full_path(dentry, scratch->full, sizeof(scratch->full));
+            send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, op_type,
+                               parent_dev, parent_ino);
             return -EPERM;
         }
     }
@@ -1174,7 +1222,9 @@ int BPF_PROG(enforce_inode_create, struct inode *dir, struct dentry *dentry, umo
     // ★ 自保专用检查（独立于 file_switch）
     if (is_self_protect_violation(dentry, filename)) {
         // bpf_printk("inode_create: SELF_PROTECT BLOCK filename=%s", filename);
-        send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_CREATE, 0, 0);
+        self_protect_full_path(dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_CREATE,
+                           parent_dev, parent_ino);
         return -EPERM;
     }
 
@@ -1270,7 +1320,9 @@ int BPF_PROG(enforce_inode_unlink, struct inode *dir, struct dentry *dentry) {
     // ★ 自保专用检查（独立于 file_switch）
     if (is_self_protect_violation(dentry, filename)) {
         // bpf_printk("inode_unlink: SELF_PROTECT BLOCK filename=%s", filename);
-        send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_DELETE, 0, 0);
+        self_protect_full_path(dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_DELETE,
+                           parent_dev, parent_ino);
         return -EPERM;
     }
 
@@ -1352,7 +1404,9 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(old_dentry, d_name.name));
     if (is_self_protect_violation(old_dentry, filename)) {
         // bpf_printk("inode_rename: SELF_PROTECT BLOCK src=%s", filename);
-        send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_RENAME, 0, 0);
+        self_protect_full_path(old_dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_RENAME,
+                           old_pdev, old_pino);
         return -EPERM;
     }
 
@@ -1361,7 +1415,9 @@ int BPF_PROG(enforce_inode_rename, struct inode *old_dir, struct dentry *old_den
     bpf_probe_read_kernel_str(filename, 64, BPF_CORE_READ(new_dentry, d_name.name));
     if (is_self_protect_violation(new_dentry, filename)) {
         // bpf_printk("inode_rename: SELF_PROTECT BLOCK dst=%s", filename);
-        send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_RENAME, 0, 0);
+        self_protect_full_path(new_dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_RENAME,
+                           new_pdev, new_pino);
         return -EPERM;
     }
 
@@ -1525,7 +1581,9 @@ int BPF_PROG(enforce_inode_mkdir, struct inode *dir, struct dentry *dentry, umod
     // ★ 自保专用检查（独立于 file_switch）
     if (is_self_protect_violation(dentry, filename)) {
         // bpf_printk("inode_mkdir: SELF_PROTECT BLOCK filename=%s", filename);
-        send_monitor_event_nocwd(scratch, EVENT_SELF_PROTECT, filename, 1, OP_CREATE, 0, 0);
+        self_protect_full_path(dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event_nocwd(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_CREATE,
+                                 parent_dev, parent_ino);
         return -EPERM;
     }
 
@@ -1616,7 +1674,9 @@ int BPF_PROG(enforce_inode_rmdir, struct inode *dir, struct dentry *dentry) {
     __u64 parent_ino = BPF_CORE_READ(dir, i_ino);
 
     if (is_self_protect_violation(dentry, filename)) {
-        send_monitor_event(scratch, EVENT_SELF_PROTECT, filename, 1, OP_DELETE, 0, 0);
+        self_protect_full_path(dentry, scratch->full, sizeof(scratch->full));
+        send_monitor_event(scratch, EVENT_SELF_PROTECT, scratch->full, 1, OP_DELETE,
+                           parent_dev, parent_ino);
         return -EPERM;
     }
 
