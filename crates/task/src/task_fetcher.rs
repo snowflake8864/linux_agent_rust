@@ -296,6 +296,26 @@ pub fn apply_config_diff(old: &NetInfoConfig, new: &NetInfoConfig) -> Result<(),
     Ok(())
 }
 
+/// 样本上传临时 zip 目录。样本源文件可能位于只读文件系统（如 snap 挂载的 squashfs），
+/// 不能把 zip 写在源文件旁边，统一放到 /opt/osec 下的可写缓存目录。
+const SAMPLE_UPLOAD_TMP_DIR: &str = "/opt/osec/cache/upload_sample";
+
+/// 生成样本上传用的临时 zip 路径：`/opt/osec/cache/upload_sample/<hash>/<源文件名>.zip`
+/// 用 hash 子目录隔离，既避免同名样本互相覆盖，也保留源文件名作为上传文件名。
+fn sample_zip_path(src_path: &str, hash: &str) -> String {
+    let file_name = Path::new(src_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sample");
+    let hash_dir: String = hash
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(64)
+        .collect();
+    let hash_dir = if hash_dir.is_empty() { "unknown" } else { hash_dir.as_str() };
+    format!("{}/{}/{}.zip", SAMPLE_UPLOAD_TMP_DIR, hash_dir, file_name)
+}
+
 /// 将单个文件打包成 zip，用于上传样本
 fn zip_single_file(src_path: &str, zip_path: &str) -> Result<(), String> {
     let file = std::fs::File::create(zip_path)
@@ -2214,6 +2234,13 @@ async fn task_upload_sample(&self, task_type: u64) -> Result<(), String> {
     let upload_full = format!("{}/{}", self.base_url, uploaddraw_url);
 
     // ── Step 4: 逐个打包上传 ──
+    if let Err(e) = fs::create_dir_all(SAMPLE_UPLOAD_TMP_DIR) {
+        return Err(format!(
+            "Cannot create sample tmp dir {}: {}",
+            SAMPLE_UPLOAD_TMP_DIR, e
+        ));
+    }
+
     for item in &samples {
         // a. 检查文件是否存在
         if !Path::new(&item.p_dir).exists() {
@@ -2221,8 +2248,14 @@ async fn task_upload_sample(&self, task_type: u64) -> Result<(), String> {
             continue;
         }
 
-        // b. 打包成 zip
-        let zip_path = format!("{}.zip", item.p_dir);
+        // b. 打包成 zip（写到 /opt/osec 缓存目录，源文件所在文件系统可能只读）
+        let zip_path = sample_zip_path(&item.p_dir, &item.p_hash);
+        if let Some(parent) = Path::new(&zip_path).parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                log_error!("Cannot create zip dir {}: {}", parent.display(), e);
+                continue;
+            }
+        }
         if let Err(e) = zip_single_file(&item.p_dir, &zip_path) {
             log_error!("Failed to zip sample {}: {}", item.p_dir, e);
             continue;
@@ -2251,8 +2284,11 @@ async fn task_upload_sample(&self, task_type: u64) -> Result<(), String> {
             }
         }
 
-        // e. 清理临时 zip
+        // e. 清理临时 zip 及其 hash 子目录
         let _ = std::fs::remove_file(&zip_path);
+        if let Some(parent) = Path::new(&zip_path).parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
         log_info!("Sample upload done: {}", item.p_dir);
     }
 
