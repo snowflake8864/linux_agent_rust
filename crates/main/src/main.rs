@@ -37,7 +37,7 @@ const PID_FILE: &str = "/var/run/osec_backend.pid";
 fn ensure_server_route_before_online() {
     use std::io;
     use std::mem;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
     use std::os::raw::c_void;
     use std::process::Command as StdCommand;
 
@@ -60,6 +60,17 @@ fn ensure_server_route_before_online() {
             return;
         }
     };
+
+    // 当前路由（默认路由或已有指定路由）已经能连到管理服务器就不动路由表。
+    let sock_addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    if TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200)).is_ok() {
+        log_info!(
+            "[startup] 当前路由已可达管理服务器 {}:{}，跳过路由自动配置",
+            server_ip,
+            port
+        );
+        return;
+    }
 
     let out = match StdCommand::new("ip").args(["-o", "-4", "addr", "show"]).output() {
         Ok(o) => o,
