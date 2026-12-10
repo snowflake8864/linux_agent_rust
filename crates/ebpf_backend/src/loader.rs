@@ -116,9 +116,28 @@ impl ModularLoader {
         }
     }
 
+    /// 加载并挂载单个 LSM 钩子。
+    /// 调用方负责把错误降级为告警：LSM 是否启用由内核启动参数决定，
+    /// 未启用时不应影响 XDP/TC/kprobe 等其它 eBPF 能力。
+    fn attach_lsm_hook(
+        bpf: &mut Bpf,
+        prog_name: &str,
+        hook: &str,
+        btf: &aya::Btf,
+    ) -> anyhow::Result<()> {
+        use aya::programs::Lsm;
+        let prog = bpf
+            .program_mut(prog_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到程序: {}", prog_name))?;
+        let lsm: &mut Lsm = prog.try_into()?;
+        lsm.load(hook, btf)?;
+        lsm.attach()?;
+        Ok(())
+    }
+
     /// 挂载文件管控 eBPF 程序 (LSM hooks)
     pub fn attach_file_programs(&mut self) -> anyhow::Result<()> {
-        use aya::programs::{KProbe, Lsm};
+        use aya::programs::KProbe;
         use aya::Btf;
 
         info!("[EbpfBackend] 🔌 获取 BTF (from sysfs)...");
@@ -129,74 +148,30 @@ impl ModularLoader {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("File agent not loaded"))?;
 
-        if let Some(prog) = bpf.program_mut("enforce_file_open") {
-            info!("[EbpfBackend] 🔌 加载 LSM: file_open...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("file_open", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: file_open");
+        // LSM 钩子是否被调用取决于内核启动参数 lsm=，运行中无法开启。
+        // 注意：即使 lsm= 不含 bpf，aya 的 Lsm::attach() 仍可能"成功"——它只是
+        // 给 BTF 里的 bpf_lsm_* trampoline 打了 fentry，但 LSM 框架不会调用它。
+        // 因此这里按能力检测直接跳过，避免产生"已挂载"的假象。
+        if crate::capability::EbpfCapability::check().bpf_lsm_ok {
+            for (prog_name, hook) in [
+                ("enforce_file_open", "file_open"),
+                ("enforce_inode_create", "inode_create"),
+                ("enforce_inode_unlink", "inode_unlink"),
+                ("enforce_inode_rename", "inode_rename"),
+                ("enforce_extort_inode_rename", "inode_rename"),
+                ("enforce_inode_rmdir", "inode_rmdir"),
+                ("enforce_inode_mkdir", "inode_mkdir"),
+            ] {
+                match Self::attach_lsm_hook(bpf, prog_name, hook, &btf) {
+                    Ok(()) => info!("[EbpfBackend] ✅ LSM attached: {}", hook),
+                    Err(e) => warn!(
+                        "[EbpfBackend] ⚠ LSM {} ({}) 挂载失败，跳过该钩子: {}",
+                        hook, prog_name, e
+                    ),
+                }
+            }
         } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_file_open");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_inode_create") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_create...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_create", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_create");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_create");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_inode_unlink") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_unlink...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_unlink", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_unlink");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_unlink");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_inode_rename") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_rename...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_rename", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_rename");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_rename");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_extort_inode_rename") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_rename (extort)...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_rename", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_rename (extort)");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_extort_inode_rename");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_inode_rmdir") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_rmdir...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_rmdir", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_rmdir");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_rmdir");
-        }
-
-        if let Some(prog) = bpf.program_mut("enforce_inode_mkdir") {
-            info!("[EbpfBackend] 🔌 加载 LSM: inode_mkdir...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("inode_mkdir", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: inode_mkdir");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_inode_mkdir");
+            warn!("[EbpfBackend] ⚠ BPF LSM 未启用，跳过全部文件管控 LSM 钩子（KProbe 等其它钩子不受影响）");
         }
 
         // vfs_mkdir 新目录继承：入口 kprobe 暂存参数，返回 kretprobe 完成继承。
@@ -226,7 +201,6 @@ impl ModularLoader {
 
     /// 挂载进程管控 eBPF 程序 (LSM bprm_check_security)
     pub fn attach_proc_programs(&mut self) -> anyhow::Result<()> {
-        use aya::programs::Lsm;
         use aya::Btf;
 
         info!("[EbpfBackend] 🔌 获取 BTF (from sysfs)...");
@@ -237,26 +211,24 @@ impl ModularLoader {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Proc agent not loaded"))?;
 
-        if let Some(prog) = bpf.program_mut("enforce_bprm_check_security") {
-            info!("[EbpfBackend] 🔌 加载 LSM: bprm_check_security (进程执行拦截)...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("bprm_check_security", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: bprm_check_security ← 进程执行将触发此钩子");
+        // task_kill：防 kill 保护；进程执行拦截：bprm_check_security。
+        // 与文件侧一样，LSM 未启用时直接跳过：attach 到未注册的 trampoline
+        // 不会产生实际拦截，还会给出误导性的"已挂载"日志。
+        if crate::capability::EbpfCapability::check().bpf_lsm_ok {
+            for (prog_name, hook) in [
+                ("enforce_bprm_check_security", "bprm_check_security"),
+                ("enforce_task_kill", "task_kill"),
+            ] {
+                match Self::attach_lsm_hook(bpf, prog_name, hook, &btf) {
+                    Ok(()) => info!("[EbpfBackend] ✅ LSM attached: {}", hook),
+                    Err(e) => warn!(
+                        "[EbpfBackend] ⚠ LSM {} ({}) 挂载失败，跳过该钩子: {}",
+                        hook, prog_name, e
+                    ),
+                }
+            }
         } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_bprm_check_security");
-        }
-
-        // task_kill hook: prevent protected processes (agent + designated PIDs)
-        // from being killed by external processes
-        if let Some(prog) = bpf.program_mut("enforce_task_kill") {
-            info!("[EbpfBackend] 🔌 加载 LSM: task_kill (防杀保护)...");
-            let lsm: &mut Lsm = prog.try_into()?;
-            lsm.load("task_kill", &btf)?;
-            lsm.attach()?;
-            info!("[EbpfBackend] ✅ LSM attached: task_kill ← 保护进程不被 kill");
-        } else {
-            warn!("[EbpfBackend] ⚠ 未找到程序: enforce_task_kill");
+            warn!("[EbpfBackend] ⚠ BPF LSM 未启用，跳过进程管控/防杀 LSM 钩子");
         }
 
         Ok(())
