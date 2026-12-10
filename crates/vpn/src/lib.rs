@@ -10,7 +10,7 @@
 //!   直连 /opt/greatwall_vpn/lib 下的厂商 .so，KeepAlive5 内部阻塞+自动重连；
 //! - 子进程退出即视为隧道中断，supervisor 按退避间隔重新拉起。
 
-use logging::{log_error, log_info};
+use logging::{log_error, log_info, log_warn};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,12 +140,20 @@ fn spawn_helper(helper: &str, conf_path: &str, client_conf: &str) -> Result<Chil
         Ok(existing) if !existing.is_empty() => format!("{}:{}", lib_dir, existing),
         _ => lib_dir,
     };
-    Command::new(helper)
+    let child = Command::new(helper)
         .arg(conf_path)
         .arg(client_conf)
         .env("LD_LIBRARY_PATH", ld_library_path)
         .spawn()
-        .map_err(|e| format!("拉起 {} 失败: {}", helper, e))
+        .map_err(|e| format!("拉起 {} 失败: {}", helper, e))?;
+
+    // 刚拉起的 vpn-helper 会读写 /opt/osec/log 和证书，加入自保白名单 slot 1，
+    // 避免被当成外部进程触发自保目录告警/拦截。
+    let pid = child.id();
+    if let Err(e) = common::backend::with_backend(|b| b.add_trusted_pid(pid)) {
+        log_warn!("[vpn] 注册 vpn-helper(pid={}) 自保白名单失败: {}", pid, e);
+    }
+    Ok(child)
 }
 
 fn supervise_loop(helper: String, conf_path: String, client_conf: String) {

@@ -474,6 +474,22 @@ impl ModularLoader {
         Ok(())
     }
 
+    /// 把产品子进程（vpn-helper）写入 agent_pids[1]，放行自保目录规则。
+    /// slot 0 留给 MagicArmor_0 自己，slot 1 只由 VPN supervisor 注册它刚拉起的子进程。
+    pub fn add_trusted_pid(bpf: &mut Bpf, pid: u32) -> anyhow::Result<()> {
+        let map = match bpf.map_mut("agent_pids") {
+            Some(m) => m,
+            None => {
+                info!("[EbpfBackend] agent_pids map 不存在，跳过");
+                return Ok(());
+            }
+        };
+        let mut arr: Array<_, u32> = Array::try_from(map)?;
+        arr.set(1, pid, 0)?;
+        info!("[EbpfBackend] ✅ agent_pids[1] = {} (vpn-helper 已加入自保白名单)", pid);
+        Ok(())
+    }
+
     /// 启用/禁用 eBPF 模块的 feature_switches
     /// feature_idx: 0=FILE, 1=PROC, 2=NET
     pub fn enable_feature(bpf: &mut Bpf, feature_idx: u32, enabled: bool) -> anyhow::Result<()> {

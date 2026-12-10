@@ -148,6 +148,10 @@ pub trait SecurityBackend: Send + Sync {
         Ok(())
     }
     fn write_self_protection(&self, num: u32) -> Result<(), String>;
+    /// 把产品子进程加入自保白名单（默认空操作）。
+    fn add_trusted_pid(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
 
     // ── 退出清理 ──
     /// 进程退出前的后端清理（eBPF 模式：卸载 XDP/TC 网络管控程序 + 还原 sysctl），默认无操作。

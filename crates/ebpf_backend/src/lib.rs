@@ -6373,6 +6373,15 @@ impl SecurityBackend for EbpfBackend {
         self.write_self_protect_dirs(enabled)
     }
 
+    fn add_trusted_pid(&self, pid: u32) -> Result<(), String> {
+        let mut loader = self.loader.lock().unwrap();
+        if let Some(bpf) = loader.file_bpf_mut() {
+            ModularLoader::add_trusted_pid(bpf, pid)
+                .map_err(|e| format!("agent_pids add failed: {}", e))?;
+        }
+        Ok(())
+    }
+
     /// 退出清理：显式卸载 XDP/TC 网络管控 eBPF（TC filter 内核态持有 prog 引用，
     /// 不显式卸载会残留并持续拦截流量），再还原 NET_AGENT 挂载时修改的 sysctl
     /// （accept_local / ip_forward）

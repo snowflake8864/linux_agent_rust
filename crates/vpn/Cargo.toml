@@ -11,6 +11,7 @@ toml = "0.8"
 toml_edit = "0.22"
 net_client = { path = "../net_client" }
 logging = { path = "../logging" }
+common = { path = "../common" }
 log = "0.4"
 
 [dev-dependencies]
