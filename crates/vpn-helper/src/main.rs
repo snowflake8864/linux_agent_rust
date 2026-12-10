@@ -569,6 +569,17 @@ fn server_ip_addr() -> Option<String> {
         .map(|a| a.ip().to_string())
 }
 
+/// 当前路由（默认路由或已有指定路由）已经能连到管理服务器时，不再改路由表。
+fn current_route_ok(ip: &str, port: u16) -> bool {
+    use std::net::{SocketAddr, SocketAddrV4, TcpStream};
+    let parsed: Ipv4Addr = match ip.parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let addr = SocketAddr::V4(SocketAddrV4::new(parsed, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).is_ok()
+}
+
 /// 自动探测：哪块网卡能连到 SERVER_IP:port，就用它作为出口。
 /// 不靠默认路由，也不靠 ping。
 fn probed_egress() -> Option<RouteEgress> {
@@ -822,9 +833,13 @@ fn main() {
         }
     };
 
-    // 解析结果可能与 DNS 服务器不在同一出口（多网卡/多默认路由时尤其常见），
-    // 给两个服务器 IP 加 /32 主机路由，强制 SDK 走与 DNS 相同的网卡。
-    if let Some(egress) = probed_egress()
+    // 当前路由已可达就不动路由表；只有连不上时才探测并加 /32 主机路由。
+    let current_ok = server_ip_addr()
+        .map(|ip| current_route_ok(&ip, server_port()))
+        .unwrap_or(false);
+    if current_ok {
+        log_info!("[vpn-helper] 当前路由已可达管理服务器，跳过主机路由配置");
+    } else if let Some(egress) = probed_egress()
         .or_else(server_ip_egress)
         .or_else(|| dns_egress(&conf.dns.servers))
     {
