@@ -28,6 +28,17 @@ use std::time::Duration;
 
 const PID_FILE: &str = "/var/run/osec_backend.pid";
 
+/// 上报用的后端版本串：BPF LSM 未启用时，文件/进程/防杀不会生效，
+/// 在版本串后加括号说明，方便服务端直接看出哪些能力缺失。
+/// 保留 "ebpf" 前缀，避免影响现有按前缀判断后端类型的逻辑。
+fn ebpf_mod_ver(base: &str) -> String {
+    if EbpfCapability::check().bpf_lsm_ok {
+        base.to_string()
+    } else {
+        format!("{}(NoLSM)", base)
+    }
+}
+
 fn pid_is_running(pid: u32) -> bool {
     Path::new(&format!("/proc/{}", pid)).exists()
 }
@@ -356,7 +367,7 @@ async fn main() -> std::io::Result<()> {
                     }
                 }
 
-                cfg.mod_ver = "ebpf".to_string();
+                cfg.mod_ver = ebpf_mod_ver("ebpf");
                 ebpf
             }
             _ => {
@@ -473,7 +484,7 @@ async fn main() -> std::io::Result<()> {
                                             }
                                         }
 
-                                        cfg.mod_ver = "ebpf-fallback".to_string();
+                                        cfg.mod_ver = ebpf_mod_ver("ebpf-fallback");
                                         ebpf
                                     }
                                 }
