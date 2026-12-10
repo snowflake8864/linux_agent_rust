@@ -210,8 +210,13 @@ check_and_enable_bpf_lsm() {
 
     if [ -n "\$LSM_LINE" ]; then
         LINE_NUM=\$(echo "\$LSM_LINE" | cut -d: -f1)
-        echo "   📝 Appending bpf to lsm= at line \$LINE_NUM"
-        sed -i "\${LINE_NUM}s/lsm=\([^\" ]*\)/lsm=\1,bpf/" /etc/default/grub
+        LSM_VALUE=\$(echo "\$LSM_LINE" | sed 's/.*lsm=\([^" ]*\).*/\1/')
+        if echo "\$LSM_VALUE" | grep -qw 'bpf'; then
+            echo "   ✅ bpf already present in lsm= at line \$LINE_NUM, skip appending"
+        else
+            echo "   📝 Appending bpf to lsm= at line \$LINE_NUM"
+            sed -i "\${LINE_NUM}s/lsm=\([^\" ]*\)/lsm=\1,bpf/" /etc/default/grub
+        fi
     else
         echo "   📝 Adding lsm=bpf to GRUB_CMDLINE_LINUX"
         if grep -q '^GRUB_CMDLINE_LINUX=' /etc/default/grub; then
