@@ -31,6 +31,168 @@ const PID_FILE: &str = "/var/run/osec_backend.pid";
 /// 上报用的后端版本串：BPF LSM 未启用时，文件/进程/防杀不会生效，
 /// 在版本串后加括号说明，方便服务端直接看出哪些能力缺失。
 /// 保留 "ebpf" 前缀，避免影响现有按前缀判断后端类型的逻辑。
+/// 启动阶段探测哪块网卡能连到管理服务器，并提前安装 /32 主机路由。
+/// 必须早于 probe_online()，否则 agent 的 /v1/auth 会先按错误的默认路由超时。
+/// 只做 TCP 连接探测（服务器可能禁 ping），不依赖 vpn-helper。
+fn ensure_server_route_before_online() {
+    use std::io;
+    use std::mem;
+    use std::net::Ipv4Addr;
+    use std::os::raw::c_void;
+    use std::process::Command as StdCommand;
+
+    let (server_ip, server_url) = {
+        let cfg = NETINFO_CONFIG.lock().unwrap();
+        (cfg.server_ip.clone(), cfg.server_ip_port.clone())
+    };
+    if server_ip.is_empty() {
+        return;
+    }
+    let port: u16 = server_url
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim_end_matches('/').parse().ok())
+        .unwrap_or(443);
+    let ip: Ipv4Addr = match server_ip.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            log_warn!("[startup] SERVER_IP={} 不是 IPv4，跳过路由自动配置", server_ip);
+            return;
+        }
+    };
+
+    let out = match StdCommand::new("ip").args(["-o", "-4", "addr", "show"]).output() {
+        Ok(o) => o,
+        Err(e) => {
+            log_warn!("[startup] 枚举网卡失败: {}", e);
+            return;
+        }
+    };
+
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let dev = tokens[1];
+        if dev == "lo" {
+            continue;
+        }
+        let state = fs::read_to_string(format!("/sys/class/net/{}/operstate", dev))
+            .unwrap_or_default();
+        if !state.trim().eq_ignore_ascii_case("up") {
+            continue;
+        }
+        let addr = match tokens.iter().position(|x| *x == "inet").and_then(|i| tokens.get(i + 1)) {
+            Some(a) => *a,
+            None => continue,
+        };
+        let src_ip: Ipv4Addr = match addr.split('/').next().unwrap_or("").parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if src_ip.is_loopback() || src_ip.is_link_local() {
+            continue;
+        }
+
+        // SO_BINDTODEVICE + 非阻塞 TCP 连接探测
+        let reachable = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                continue;
+            }
+            let mut dev_bytes = dev.as_bytes().to_vec();
+            dev_bytes.push(0);
+            let ok_bind = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                dev_bytes.as_ptr() as *const c_void,
+                dev_bytes.len() as libc::socklen_t,
+            ) == 0;
+            if !ok_bind {
+                libc::close(fd);
+                continue;
+            }
+            libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            let mut sock_addr: libc::sockaddr_in = mem::zeroed();
+            sock_addr.sin_family = libc::AF_INET as u16;
+            sock_addr.sin_port = port.to_be();
+            sock_addr.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+            let rc = libc::connect(
+                fd,
+                &sock_addr as *const _ as *const libc::sockaddr,
+                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            );
+            let mut ok = rc == 0;
+            if !ok && io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS) {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
+                    revents: 0,
+                };
+                if libc::poll(&mut pfd, 1, 1200) > 0 {
+                    let mut err: libc::c_int = 0;
+                    let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    if libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut err as *mut _ as *mut c_void,
+                        &mut len,
+                    ) == 0 && err == 0
+                    {
+                        ok = true;
+                    }
+                }
+            }
+            libc::close(fd);
+            ok
+        };
+
+        if reachable {
+            let via = StdCommand::new("ip")
+                .args(["route", "show", "default", "dev", dev])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let t: Vec<&str> = text.split_whitespace().collect();
+                    t.iter()
+                        .position(|x| *x == "via")
+                        .and_then(|i| t.get(i + 1))
+                        .map(|s| s.to_string())
+                });
+            let mut args: Vec<String> = vec![
+                "route".into(),
+                "replace".into(),
+                format!("{}/32", server_ip),
+            ];
+            if let Some(v) = &via {
+                args.push("via".into());
+                args.push(v.clone());
+            }
+            args.push("dev".into());
+            args.push(dev.to_string());
+            args.push("src".into());
+            args.push(src_ip.to_string());
+            match StdCommand::new("ip").args(&args).status() {
+                Ok(st) if st.success() => log_info!(
+                    "[startup] 管理服务器路由已配置: {}/32 via {} dev {}（探测 {} 可达）",
+                    server_ip,
+                    via.as_deref().unwrap_or("(direct)"),
+                    dev,
+                    dev
+                ),
+                Ok(st) => log_warn!("[startup] 配置管理服务器路由失败: ip {} 退出码 {}", args.join(" "), st),
+                Err(e) => log_warn!("[startup] 配置管理服务器路由失败: {}", e),
+            }
+            return;
+        }
+    }
+    log_warn!("[startup] 未找到可达管理服务器 {} 的网卡，跳过路由自动配置", server_ip);
+}
+
 fn ebpf_mod_ver(base: &str) -> String {
     if EbpfCapability::check().bpf_lsm_ok {
         base.to_string()
@@ -220,6 +382,9 @@ async fn main() -> std::io::Result<()> {
 
     // 启动早期同步探测服务器连通性：拿到 token 才算真正在线。
     // 在线则跳过 DB 进程策略加载（交给服务器重推），离线才加载本地表并下发。
+    // 先给管理服务器装好正确出口的路由，再做在线探测，避免 /v1/auth 走错网卡超时。
+    ensure_server_route_before_online();
+
     let online = match online::probe_online(Duration::from_secs(5)).await {
         Some(_) => { log_info!("[startup] 在线探测成功（拿到 token），跳过 DB 进程策略加载"); true }
         None => { log_info!("[startup] 在线探测失败（拿不到 token），按离线处理"); false }
