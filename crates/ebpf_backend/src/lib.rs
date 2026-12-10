@@ -1277,6 +1277,9 @@ impl EbpfBackend {
 
     pub fn init(&self) -> anyhow::Result<()> {
         info!("[EbpfBackend] ===== 开始挂载 eBPF 程序到内核 =====");
+        if !crate::capability::EbpfCapability::check().bpf_lsm_ok {
+            warn!("[EbpfBackend] ⚠ 当前内核未启用 BPF LSM：文件/进程/防杀钩子不可用，网络 eBPF 功能仍可正常运行");
+        }
         let mut loader = self.loader.lock().unwrap();
 
         if self.file_loaded {
@@ -1302,7 +1305,7 @@ impl EbpfBackend {
                     warn!("[EbpfBackend] ⚠ file_agent 无 event_ringbuf map，文件事件不上报");
                 }
             }
-            info!("[EbpfBackend] ✅ File agent 挂载完成");
+            info!("[EbpfBackend] ✅ File agent 挂载流程完成（LSM 钩子按内核能力挂载）");
         } else {
             info!("[EbpfBackend] file_loaded=false，跳过 file agent 挂载");
         }
@@ -1330,7 +1333,7 @@ impl EbpfBackend {
                     warn!("[EbpfBackend] ❌ 未找到 event_ringbuf map");
                 }
             }
-            info!("[EbpfBackend] ✅ Proc agent 挂载完成");
+            info!("[EbpfBackend] ✅ Proc agent 挂载流程完成（LSM 钩子按内核能力挂载）");
         } else {
             info!("[EbpfBackend] proc_loaded=false，跳过 proc agent 挂载");
         }
@@ -6340,6 +6343,12 @@ impl SecurityBackend for EbpfBackend {
     /// 不依赖 file_switch，也不依赖 token/GLOBAL_PATTERN_MGR。
     fn write_self_protection(&self, num: u32) -> Result<(), String> {
         let enabled = num != 0;
+        // 自保依赖 task_kill / 自保目录 LSM 钩子。内核没启用 BPF LSM 时
+        // 即使写 map 也不会生效，直接跳过并告警，避免误报"已启用"。
+        if !crate::capability::EbpfCapability::check().bpf_lsm_ok {
+            warn!("[EbpfBackend] BPF LSM 未启用，自保（防 kill / 自保目录）不会生效，跳过下发");
+            return Ok(());
+        }
         let agent_pid = std::process::id();
         {
             let mut loader = self.loader.lock().unwrap();

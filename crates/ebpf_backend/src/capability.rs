@@ -26,12 +26,16 @@ impl EbpfCapability {
         cap
     }
 
-    /// 所有检测是否通过
+    /// 运行 eBPF 模式的硬性条件。
+    ///
+    /// BPF LSM 由内核启动参数 lsm= 决定，运行中无法开启；它只影响
+    /// 文件/进程/防杀等 LSM 钩子，不影响 XDP/TC/kprobe 等 eBPF 能力。
+    /// 因此这里不再把 bpf_lsm_ok 作为硬性门槛，缺 LSM 时降级运行而非整体退出。
     pub fn all_ok(&self) -> bool {
-        self.kernel_ok && self.btf_ok && self.bpf_lsm_ok && self.bpf_fs_ok
+        self.kernel_ok && self.btf_ok && self.bpf_fs_ok
     }
 
-    /// 返回失败原因的中文描述
+    /// 返回硬性失败原因的中文描述
     pub fn fail_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         if !self.kernel_ok {
@@ -45,17 +49,23 @@ impl EbpfCapability {
                 "BTF 不支持: /sys/kernel/btf/vmlinux 不存在，请开启 CONFIG_DEBUG_INFO_BTF".into(),
             );
         }
-        if !self.bpf_lsm_ok {
-            reasons.push(
-                "BPF LSM 未启用: /sys/kernel/security/lsm 中不含 bpf，请在 GRUB 添加 lsm=...,bpf"
-                    .into(),
-            );
-        }
         if !self.bpf_fs_ok {
             reasons
                 .push("bpffs 未挂载: /sys/fs/bpf 不存在，请 mount -t bpf bpffs /sys/fs/bpf".into());
         }
         reasons
+    }
+
+    /// 非致命告警：当前内核没有 BPF LSM 时，文件/进程/防杀钩子不可用。
+    pub fn warnings(&self) -> Vec<String> {
+        if self.bpf_lsm_ok {
+            Vec::new()
+        } else {
+            vec![
+                "BPF LSM 未启用: 文件管控/进程管控/防杀钩子将不可用，网络 eBPF 功能仍可正常运行"
+                    .into(),
+            ]
+        }
     }
 }
 

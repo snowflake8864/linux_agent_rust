@@ -274,6 +274,9 @@ async fn main() -> std::io::Result<()> {
                 log_info!("[eBPF] 内核版本: {} (ok={})", cap.kernel_version, cap.kernel_ok);
                 log_info!("[eBPF] BTF: {}  |  BPF LSM: {}  |  bpffs: {}",
                     cap.btf_ok, cap.bpf_lsm_ok, cap.bpf_fs_ok);
+                for warning in cap.warnings() {
+                    log_warn!("[eBPF] ⚠️ {}", warning);
+                }
                 if !cap.all_ok() {
                     for reason in cap.fail_reasons() {
                         log_error!("[eBPF] ❌ 能力检测失败: {}", reason);
@@ -401,6 +404,9 @@ async fn main() -> std::io::Result<()> {
                     {
                         log_warn!("驱动加载失败，尝试 fallback 到 eBPF 模式");
                         let cap = EbpfCapability::check();
+                        for warning in cap.warnings() {
+                            log_warn!("[eBPF] ⚠️ {}", warning);
+                        }
                         if !cap.all_ok() {
                             for reason in cap.fail_reasons() {
                                 log_error!("eBPF 能力检测失败: {}", reason);
