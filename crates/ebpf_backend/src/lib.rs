@@ -68,6 +68,8 @@ pub struct EbpfBackend {
     proc_switch: AtomicBool,
     /// 进程黑白名单策略是否已加载（决定何时允许开启进程检测）
     proc_detection_enabled: AtomicBool,
+    /// 当前已纳入自保的 MagicArmorAgent PID（0=无），用于 manager 重启时清理旧 PID
+    agent_manager_pid: AtomicU32,
     /// 防护模式 (对应 *_PROTECT 配置): false=监控, true=保护
     file_protect: bool,
     /// 防篡改目录操作开关（feature_switches[2]）：false=目录创建/删除不受防篡改约束
@@ -686,6 +688,7 @@ impl EbpfBackend {
             file_switch,
             proc_switch: AtomicBool::new(proc_switch),
             proc_detection_enabled: AtomicBool::new(false),
+            agent_manager_pid: AtomicU32::new(0),
             file_protect,
             tamper_dir_guard,
             proc_protect,
@@ -1271,6 +1274,61 @@ impl EbpfBackend {
         let mut loader = self.loader.lock().unwrap();
         if let Some(bpf) = loader.net_bpf_mut() {
             Self::write_server_ips_map(bpf, &ips);
+        }
+        Ok(())
+    }
+
+    /// 从 /var/run/agent_manager.pid 读取 MagicArmorAgent 的 PID。
+    /// 只接受仍存活且 comm 确为 MagicArmorAgent 的 PID，避免陈旧 pidfile 误伤无关进程。
+    fn current_agent_manager_pid() -> Option<u32> {
+        let raw = std::fs::read_to_string("/var/run/agent_manager.pid").ok()?;
+        let pid: u32 = raw.trim().parse().ok()?;
+        if pid == 0 || !Path::new(&format!("/proc/{}", pid)).exists() {
+            return None;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).ok()?;
+        if comm.trim() != "MagicArmorAgent" {
+            return None;
+        }
+        Some(pid)
+    }
+
+    /// 把 MagicArmorAgent 纳入/移出自保：同时写 agent_pids[1]（目录白名单）
+    /// 与 protected_pids（防 kill）。PID 变化时先清理旧条目。
+    fn sync_agent_manager_protection(&self, enabled: bool) -> Result<(), String> {
+        let new_pid = if enabled {
+            Self::current_agent_manager_pid().unwrap_or(0)
+        } else {
+            0
+        };
+        let old = self.agent_manager_pid.swap(new_pid, Ordering::SeqCst);
+
+        let mut loader = self.loader.lock().unwrap();
+        if old != 0 && old != new_pid {
+            if let Some(bpf) = loader.proc_bpf_mut() {
+                ModularLoader::remove_protected_pid(bpf, old)
+                    .map_err(|e| format!("protected_pids remove old agent_manager failed: {}", e))?;
+            }
+            info!(
+                "[EbpfBackend] 自保同步: MagicArmorAgent 旧 PID {} 已移出保护列表",
+                old
+            );
+        }
+        if new_pid != 0 {
+            if let Some(bpf) = loader.file_bpf_mut() {
+                ModularLoader::add_agent_manager_pid(bpf, new_pid)
+                    .map_err(|e| format!("agent_pids[1] add agent_manager failed: {}", e))?;
+            }
+            if enabled {
+                if let Some(bpf) = loader.proc_bpf_mut() {
+                    ModularLoader::add_protected_pid(bpf, new_pid)
+                        .map_err(|e| format!("protected_pids add agent_manager failed: {}", e))?;
+                }
+                info!(
+                    "[EbpfBackend] 🛡️ 自保同步: MagicArmorAgent PID {} 已纳入自保（目录白名单+防 kill）",
+                    new_pid
+                );
+            }
         }
         Ok(())
     }
@@ -6370,6 +6428,10 @@ impl SecurityBackend for EbpfBackend {
                 }
             }
         }
+
+        // MagicArmorAgent 同样纳入自保：目录白名单 + 防 kill。
+        self.sync_agent_manager_protection(enabled)?;
+
         self.write_self_protect_dirs(enabled)
     }
 

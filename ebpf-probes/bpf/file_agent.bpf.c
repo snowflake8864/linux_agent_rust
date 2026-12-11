@@ -189,9 +189,11 @@ struct {
 // Agent PID allowlist: when self_protect_switch is on, agent's own
 // file operations (e.g. writing config/net_info.ini) should not be
 // blocked by the self-protection dir_policy entries.
+// [0] = MagicArmor_0 itself
+// [1] = MagicArmorAgent (agent manager, writes /opt/osec/log/agent.log)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __type(value, __u32);
 } agent_pids SEC(".maps");
@@ -496,13 +498,16 @@ static __always_inline int feature_enabled(__u32 feature_idx) {
 // agent_pids[0]. This allows the agent to bypass self-protection
 // dir_policy rules when accessing its own files.
 static __always_inline int is_agent_process() {
-    __u32 key = 0;
-    __u32 *agent_pid = bpf_map_lookup_elem(&agent_pids, &key);
-    if (!agent_pid || *agent_pid == 0) {
-        return 0;
-    }
     __u32 my_tgid = bpf_get_current_pid_tgid() >> 32;
-    return my_tgid == *agent_pid ? 1 : 0;
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        __u32 key = i;
+        __u32 *trusted_pid = bpf_map_lookup_elem(&agent_pids, &key);
+        if (trusted_pid && *trusted_pid != 0 && my_tgid == *trusted_pid) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // 自保专用检查：从叶子 dentry 向上遍历父目录，命中 self_protect_dirs 则返回 1。

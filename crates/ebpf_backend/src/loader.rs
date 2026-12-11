@@ -474,6 +474,22 @@ impl ModularLoader {
         Ok(())
     }
 
+    /// 把 MagicArmorAgent（agent manager）写入 agent_pids[1]，
+    /// 放行其对自保目录的操作（如写 /opt/osec/log/agent.log），不再命中告警/拦截。
+    pub fn add_agent_manager_pid(bpf: &mut Bpf, pid: u32) -> anyhow::Result<()> {
+        let map = match bpf.map_mut("agent_pids") {
+            Some(m) => m,
+            None => {
+                info!("[EbpfBackend] agent_pids map 不存在，跳过");
+                return Ok(());
+            }
+        };
+        let mut arr: Array<_, u32> = Array::try_from(map)?;
+        arr.set(1, pid, 0)?;
+        info!("[EbpfBackend] ✅ agent_pids[1] = {} (MagicArmorAgent 已加入自保白名单)", pid);
+        Ok(())
+    }
+
     /// 启用/禁用 eBPF 模块的 feature_switches
     /// feature_idx: 0=FILE, 1=PROC, 2=NET
     pub fn enable_feature(bpf: &mut Bpf, feature_idx: u32, enabled: bool) -> anyhow::Result<()> {
@@ -526,8 +542,17 @@ impl ModularLoader {
             }
         };
         let mut hash: HashMap<_, u32, u8> = HashMap::try_from(map)?;
-        hash.remove(&pid)?;
-        info!("[EbpfBackend] ✅ protected_pids[{}] 已移除", pid);
+        // 幂等：PID 不在表里时直接视为成功，避免自保关闭/agent manager 重启时刷 ENOENT 告警。
+        match hash.get(&pid, 0) {
+            Ok(_) => {
+                hash.remove(&pid)?;
+                info!("[EbpfBackend] ✅ protected_pids[{}] 已移除", pid);
+            }
+            Err(aya::maps::MapError::KeyNotFound) => {
+                info!("[EbpfBackend] protected_pids[{}] 本就不存在，跳过移除", pid);
+            }
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 
