@@ -162,6 +162,11 @@ pub trait SecurityBackend: Send + Sync {
     fn remove_protected_pid(&self, _pid: u32) -> Result<(), String> {
         Ok(())
     }
+    /// 把 MagicArmorAgent（agent manager）写入自保目录白名单 agent_pids[2]，
+    /// 使其写 /opt/osec/log/agent.log 不命中自保目录告警/拦截；默认空操作。
+    fn add_agent_manager_pid(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
 
     // ── 退出清理 ──
     /// 进程退出前的后端清理（eBPF 模式：卸载 XDP/TC 网络管控程序 + 还原 sysctl），默认无操作。

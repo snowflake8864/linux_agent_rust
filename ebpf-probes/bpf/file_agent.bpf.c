@@ -189,9 +189,10 @@ struct {
 // Trusted PID allowlist for self-protection dir rules:
 // [0] = MagicArmor_0 itself
 // [1] = vpn-helper spawned by the VPN supervisor (writes /opt/osec/log, reads keys)
+// [2] = MagicArmorAgent (agent manager, writes /opt/osec/log/agent.log)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 2);
+    __uint(max_entries, 3);
     __type(key, __u32);
     __type(value, __u32);
 } agent_pids SEC(".maps");
@@ -498,7 +499,7 @@ static __always_inline int feature_enabled(__u32 feature_idx) {
 static __always_inline int is_agent_process() {
     __u32 my_tgid = bpf_get_current_pid_tgid() >> 32;
     #pragma unroll
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         __u32 key = i;
         __u32 *trusted_pid = bpf_map_lookup_elem(&agent_pids, &key);
         if (trusted_pid && *trusted_pid != 0 && my_tgid == *trusted_pid) {
