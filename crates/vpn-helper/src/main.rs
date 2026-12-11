@@ -582,18 +582,33 @@ fn current_route_ok(ip: &str, port: u16) -> bool {
 
 /// 自动探测：哪块网卡能连到 SERVER_IP:port，就用它作为出口。
 /// 不靠默认路由，也不靠 ping。
-fn probed_egress() -> Option<RouteEgress> {
-    let ip = server_ip_addr()?;
-    let port = server_port();
+/// 取某块网卡的下一跳：优先默认路由，其次该网卡上任意带 via 的路由。
+/// 非直连目标没有下一跳就发不出去，所以必须尽力找到网关。
+fn gateway_for_dev(dev: &str) -> Option<String> {
+    for args in [
+        vec!["route", "show", "default", "dev", dev],
+        vec!["route", "show", "dev", dev],
+    ] {
+        if let Ok(out) = Command::new("ip").args(&args).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let (via, _, _) = parse_route_tokens(line);
+                if let Some(via) = via {
+                    return Some(via);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 针对任意目标 IP:port 探测出口，而不是固定用管理服务器。
+/// 管理服务器和 VPN 服务器可能在不同网络（例如前者走 enx，后者走 br0）。
+fn probed_egress_for(ip: &str, port: u16) -> Option<RouteEgress> {
     for (dev, src) in up_ifaces_with_ipv4() {
-        if tcp_probe_dev(&dev, &ip, port) {
-            let via = Command::new("ip")
-                .args(["route", "show", "default", "dev", &dev])
-                .output()
-                .ok()
-                .and_then(|o| parse_route_tokens(&String::from_utf8_lossy(&o.stdout)).0);
+        if tcp_probe_dev(&dev, ip, port) {
+            let via = gateway_for_dev(&dev);
             log_info!(
-                "[vpn-helper] 出口探测成功: SERVER_IP={}:{} 可经 {} (src={}, via={})",
+                "[vpn-helper] 出口探测成功: {}:{} 可经 {} (src={}, via={})",
                 ip,
                 port,
                 dev,
@@ -833,30 +848,51 @@ fn main() {
         }
     };
 
-    // 当前路由已可达就不动路由表；只有连不上时才探测并加 /32 主机路由。
-    let current_ok = server_ip_addr()
-        .map(|ip| current_route_ok(&ip, server_port()))
-        .unwrap_or(false);
-    if current_ok {
-        log_info!("[vpn-helper] 当前路由已可达管理服务器，跳过主机路由配置");
-    } else if let Some(egress) = probed_egress()
-        .or_else(server_ip_egress)
-        .or_else(|| dns_egress(&conf.dns.servers))
-    {
-        log_info!(
-            "[vpn-helper] 使用{}出口: via {} dev {}",
-            egress.source,
-            egress.via.as_deref().unwrap_or("(direct)"),
-            egress.dev
-        );
-        // 管理服务器自己也要走探测出的出口，否则 agent 到 SERVER_IP 仍会走错误默认路由。
-        if let Some(server_ip) = server_ip_addr() {
-            ensure_host_route(&server_ip, &egress);
+    // 三个目标独立判断：当前路由可达就不动；不可达才探测该目标自己的出口。
+    // 管理服务器和 VPN/协同签名服务器可能属于不同网络（如 enx 与 br0）。
+    let mut targets: Vec<(&str, String, u16)> = Vec::new();
+    if let Some(ip) = server_ip_addr() {
+        targets.push(("管理服务器", ip, server_port()));
+    }
+    targets.push(("VPN 网关", vpn_serv_ip.clone(), conf.vpn.serv_port));
+    targets.push(("协同签名", cosign_serv_ip.clone(), conf.copysign.serv_port));
+
+    for (name, ip, port) in targets {
+        if current_route_ok(&ip, port) {
+            log_info!(
+                "[vpn-helper] {} {}:{} 当前路由可达，跳过路由配置",
+                name, ip, port
+            );
+            continue;
         }
-        ensure_host_route(&vpn_serv_ip, &egress);
-        ensure_host_route(&cosign_serv_ip, &egress);
-    } else {
-        log_warn!("[vpn-helper] 无法确定服务器出口路由，跳过主机路由");
+        // 管理服务器探测失败时仍有基于路由表的兼容回退；VPN/签名目标只信实测出口。
+        let egress = probed_egress_for(&ip, port).or_else(|| {
+            if name == "管理服务器" {
+                server_ip_egress().or_else(|| dns_egress(&conf.dns.servers))
+            } else {
+                None
+            }
+        });
+        match egress {
+            Some(e) => {
+                log_info!(
+                    "[vpn-helper] {} {}:{} 使用{}出口: via {} dev {}",
+                    name,
+                    ip,
+                    port,
+                    e.source,
+                    e.via.as_deref().unwrap_or("(direct)"),
+                    e.dev
+                );
+                ensure_host_route(&ip, &e);
+            }
+            None => log_warn!(
+                "[vpn-helper] {} {}:{} 无法确定出口路由（检查网卡是否配置了默认路由/下一跳；仅绑定网卡不能代替路由），跳过主机路由",
+                name,
+                ip,
+                port
+            ),
+        }
     }
 
     // client.conf 里的 serverip/serverPort 同步成解析后的 IP，避免 SDK 自己拿到域名。

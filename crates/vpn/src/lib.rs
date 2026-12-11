@@ -354,24 +354,52 @@ pub async fn provision(
         .unwrap_or("")
         .trim()
         .to_string();
+    // 新版 getSn 把 VPN 网关和协同签名地址分开返回，并附带 DNS 列表。
+    let vpn_addr = data
+        .get("vpn_addr")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let dns_servers: Vec<String> = data
+        .get("dns")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     if key.is_empty() || password.is_empty() {
         return Err("/v1/getSn 返回的 key/password 为空".to_string());
     }
     log_info!(
-        "[vpn] /v1/getSn 返回: code={} msg={} addr={} key={} password={}",
+        "[vpn] /v1/getSn 返回: code={} msg={} addr={} vpn_addr={} dns={:?} key={} password={}",
         code,
         v.get("msg").and_then(|m| m.as_str()).unwrap_or(""),
         if addr.is_empty() { "<空>" } else { &addr },
+        if vpn_addr.is_empty() { "<空>" } else { &vpn_addr },
+        dns_servers,
         key,
         if password.is_empty() { "<空>" } else { "***" }
     );
 
-    let (host, port) = split_addr(&addr);
-    let changed = if host.is_empty() {
-        apply_provision(conf_path, &key, &password, None, None)?
+    let (cosign_host, cosign_port) = split_addr(&addr);
+    let (vpn_host, vpn_port) = split_addr(&vpn_addr);
+    let vpn_host = if vpn_host.is_empty() {
+        None
     } else {
-        apply_provision(conf_path, &key, &password, Some(&host), port)?
+        Some(vpn_host.as_str())
     };
+    let changed = apply_provision_full(
+        conf_path,
+        &key,
+        &password,
+        if cosign_host.is_empty() { None } else { Some(&cosign_host) },
+        cosign_port,
+        vpn_host,
+        vpn_port,
+        &dns_servers,
+    )?;
 
     Ok(ProvisionResult {
         changed,
@@ -404,14 +432,17 @@ fn normalize_empty_managed_values(text: &str) -> String {
 }
 
 /// 逐项比对并只改有差异的字段，保留原文件其余内容与格式。
-fn apply_provision(
+fn apply_provision_full(
     conf_path: &str,
     key: &str,
     password: &str,
-    host: Option<&str>,
-    port: Option<u16>,
+    cosign_host: Option<&str>,
+    cosign_port: Option<u16>,
+    vpn_host: Option<&str>,
+    vpn_port: Option<u16>,
+    dns_servers: &[String],
 ) -> Result<bool, String> {
-    use toml_edit::{value, DocumentMut};
+    use toml_edit::{value, Array, DocumentMut};
 
     let raw =
         fs::read_to_string(conf_path).map_err(|e| format!("读取 {} 失败: {}", conf_path, e))?;
@@ -437,18 +468,20 @@ fn apply_provision(
         doc["auth"]["password"] = value(password);
         changed.push("auth.password");
     }
-    if let Some(h) = host {
+    if let Some(h) = cosign_host {
         if get_str(&doc, "copsign", "serv_ip").as_deref() != Some(h) {
             doc["copsign"]["serv_ip"] = value(h);
             changed.push("copsign.serv_ip");
         }
-        // 同一下发地址也同步到 VPN 网关的 serv_ip（端口仍用配置里的 8444/8443）
+    }
+    // 新版 vpn_addr 单独下发 VPN 网关；旧版没有该字段时仍沿用 addr 的 host。
+    if let Some(h) = vpn_host.or(cosign_host) {
         if get_str(&doc, "vpn", "serv_ip").as_deref() != Some(h) {
             doc["vpn"]["serv_ip"] = value(h);
             changed.push("vpn.serv_ip");
         }
     }
-    if let Some(p) = port {
+    if let Some(p) = cosign_port {
         let want = p as i64;
         let cur = doc
             .get("copsign")
@@ -459,6 +492,37 @@ fn apply_provision(
             changed.push("copsign.serv_port");
         }
     }
+    if let Some(p) = vpn_port {
+        let want = p as i64;
+        let cur = doc
+            .get("vpn")
+            .and_then(|t| t.get("serv_port"))
+            .and_then(|v| v.as_integer());
+        if cur != Some(want) {
+            doc["vpn"]["serv_port"] = value(want);
+            changed.push("vpn.serv_port");
+        }
+    }
+    if !dns_servers.is_empty() {
+        let cur: Vec<String> = doc
+            .get("dns")
+            .and_then(|t| t.get("servers"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if cur != dns_servers {
+            let mut arr = Array::new();
+            for s in dns_servers {
+                arr.push(s.as_str());
+            }
+            doc["dns"]["servers"] = value(arr);
+            changed.push("dns.servers");
+        }
+    }
 
     if changed.is_empty() {
         return Ok(false);
@@ -466,6 +530,17 @@ fn apply_provision(
     write_atomic(conf_path, &doc.to_string())?;
     log_info!("[vpn] vpn.conf 已更新: {}", changed.join(", "));
     Ok(true)
+}
+
+/// 旧调用/测试用的兼容入口：只下发协同签名地址，网关端口保持配置值，不动 DNS。
+fn apply_provision(
+    conf_path: &str,
+    key: &str,
+    password: &str,
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Result<bool, String> {
+    apply_provision_full(conf_path, key, password, host, port, None, None, &[])
 }
 
 fn write_atomic(path: &str, content: &str) -> Result<(), String> {
@@ -643,6 +718,71 @@ cert_save_path = "/tmp/"
 
         // 同样内容再跑一次不应再写文件
         assert!(!apply_provision(p, "new", "newp", Some("3.3.3.3"), Some(9090)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_provision_full_writes_vpn_addr_and_dns() {
+        let dir = std::env::temp_dir().join(format!("vpn-conf-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vpn.conf");
+        std::fs::write(
+            &path,
+            r#"[vpn]
+serv_ip = "old-vpn"
+serv_port = 8444
+
+[copsign]
+serv_ip = "old-cosign"
+serv_port = 8080
+
+[auth]
+username = "old"
+password = "oldp"
+"#,
+        )
+        .unwrap();
+
+        let dns = vec!["10.32.255.1".to_string(), "10.32.255.2".to_string()];
+        let p = path.to_str().unwrap();
+        assert!(apply_provision_full(
+            p,
+            "SN1",
+            "pw1",
+            Some("casys.xxqj05.cn"),
+            Some(8086),
+            Some("cagw.xxqj05.cn"),
+            Some(8443),
+            &dns,
+        )
+        .unwrap());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["auth"]["username"].as_str(), Some("SN1"));
+        assert_eq!(v["copsign"]["serv_ip"].as_str(), Some("casys.xxqj05.cn"));
+        assert_eq!(v["copsign"]["serv_port"].as_integer(), Some(8086));
+        assert_eq!(v["vpn"]["serv_ip"].as_str(), Some("cagw.xxqj05.cn"));
+        assert_eq!(v["vpn"]["serv_port"].as_integer(), Some(8443));
+        let got: Vec<&str> = v["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(got, vec!["10.32.255.1", "10.32.255.2"]);
+
+        assert!(!apply_provision_full(
+            p,
+            "SN1",
+            "pw1",
+            Some("casys.xxqj05.cn"),
+            Some(8086),
+            Some("cagw.xxqj05.cn"),
+            Some(8443),
+            &dns,
+        )
+        .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
