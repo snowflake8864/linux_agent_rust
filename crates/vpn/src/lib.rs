@@ -237,11 +237,107 @@ fn supervise_loop(helper: String, conf_path: String, client_conf: String) {
     log_info!("[vpn] 保活线程退出");
 }
 
+/// 判断某进程是否仍活着（僵尸态视为已结束：fd 已释放，tun 已销毁）。
+fn process_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) else {
+        return false;
+    };
+    // stat 格式: pid (comm) state ...，comm 可能含空格/括号，取最后一个 ')' 之后的首字段
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    match stat[close + 1..].split_whitespace().next() {
+        Some(state) => state != "Z",
+        None => false,
+    }
+}
+
+/// 判断 argv[0] 是否是目标 helper（按文件名比对，兼容绝对路径/相对路径调用）。
+fn is_helper_argv0(argv0: &[u8], helper: &str) -> bool {
+    let argv0 = String::from_utf8_lossy(argv0);
+    let base = Path::new(argv0.as_ref())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let want = Path::new(helper)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vpn-helper");
+    base == want
+}
+
+/// 清理残留的 vpn-helper 进程（上一个 agent 实例被强杀后留下的孤儿）。
+///
+/// tun 是 persist off，只有 helper 进程退出、fd 关闭后 tun 才会消失；
+/// 不先清理就会出现两个 helper / 两个 tun 并存。
+/// 只杀命令行匹配 vpn-helper 的进程，不碰 agent 自身或其它产品。
+fn cleanup_stale_helpers(helper: &str) -> usize {
+    let self_pid = std::process::id();
+
+    let mut stale: Vec<u32> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let argv0 = cmdline
+                .split(|&b| b == 0)
+                .find(|s| !s.is_empty())
+                .unwrap_or(&[]);
+            if is_helper_argv0(argv0, helper) {
+                stale.push(pid);
+            }
+        }
+    }
+    if stale.is_empty() {
+        return 0;
+    }
+
+    let mut killed = 0;
+    for pid in &stale {
+        log_info!("[vpn] 清理残留 vpn-helper(pid={})", pid);
+        // agent 在 agent_pids[0] 里，task_kill hook 放行 agent 发信号；
+        // helper 只进 agent_pids[1]（自保目录放行），不在 protected_pids，可被 kill。
+        let rc = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+        if rc == 0 {
+            killed += 1;
+        } else {
+            log_warn!(
+                "[vpn] kill 残留 vpn-helper(pid={}) 失败: {}",
+                pid,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    // 等这些进程真正退出（tun fd 释放），最多 ~2s。
+    for _ in 0..40 {
+        if !stale.iter().any(|&p| process_alive(p)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    killed
+}
+
 /// 后台拉起拨号子进程并保活（不阻塞调用方），tun 建立后 agent 的服务器连接即可走 VPN。
 pub fn start_background(helper: String, conf_path: String, client_conf: String) {
     if VPN_RUNNING.swap(true, Ordering::SeqCst) {
         log_info!("[vpn] 已在运行，跳过重复拉起");
         return;
+    }
+    // 先清理上一个 agent 实例残留的 helper，避免两个 helper / 两个 tun 并存。
+    // 必须在置 VPN_STOP=false、拉起本 agent 的 helper 之前做。
+    let cleaned = cleanup_stale_helpers(&helper);
+    if cleaned > 0 {
+        log_info!("[vpn] 已清理 {} 个残留 vpn-helper", cleaned);
     }
     VPN_STOP.store(false, Ordering::SeqCst);
     std::thread::Builder::new()
@@ -784,6 +880,16 @@ password = "oldp"
         )
         .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_helper_argv0_matches_basename() {
+        let helper = "/opt/greatwall_vpn/vpn-helper";
+        assert!(is_helper_argv0(b"/opt/greatwall_vpn/vpn-helper", helper));
+        assert!(is_helper_argv0(b"vpn-helper", helper));
+        assert!(!is_helper_argv0(b"/usr/bin/other-helper", helper));
+        assert!(!is_helper_argv0(b"/opt/osec/MagicArmor_0", helper));
+        assert!(!is_helper_argv0(b"", helper));
     }
 
     #[test]

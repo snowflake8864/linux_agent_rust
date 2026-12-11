@@ -13,6 +13,7 @@ net_client = { path = "../net_client" }
 logging = { path = "../logging" }
 common = { path = "../common" }
 log = "0.4"
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
