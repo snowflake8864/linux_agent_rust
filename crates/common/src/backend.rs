@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// DpiWriter adapter: bridges `pattern::DpiWriter` → `SecurityBackend`.
@@ -152,11 +153,36 @@ pub trait SecurityBackend: Send + Sync {
     fn add_trusted_pid(&self, _pid: u32) -> Result<(), String> {
         Ok(())
     }
+    /// 把产品子进程（vpn-helper）加入防 kill 保护列表 protected_pids。
+    /// 仅自保开启时生效；默认空操作（driver/noop 后端无需处理）。
+    fn add_protected_pid(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// 从防 kill 保护列表移除产品子进程；默认空操作。
+    fn remove_protected_pid(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
 
     // ── 退出清理 ──
     /// 进程退出前的后端清理（eBPF 模式：卸载 XDP/TC 网络管控程序 + 还原 sysctl），默认无操作。
     /// driver/noop 后端无需清理。
     fn shutdown(&self) {}
+}
+
+/// 受信任的 vpn-helper 子进程 PID（0 = 无）。
+/// 由 VPN supervisor 在拉起 helper 时写入，可能在后端初始化之前发生，
+/// 因此放在 common 层做全局桥接；后端在应用自保开关时读取该值，
+/// 把 helper 同时写入 protected_pids（防 kill）。
+static TRUSTED_HELPER_PID: AtomicU32 = AtomicU32::new(0);
+
+/// 记录当前 vpn-helper 子进程 PID（拨号器每次 spawn 后调用）。
+pub fn set_helper_pid(pid: u32) {
+    TRUSTED_HELPER_PID.store(pid, Ordering::SeqCst);
+}
+
+/// 读取当前 vpn-helper 子进程 PID；0 表示尚未拉起。
+pub fn helper_pid() -> u32 {
+    TRUSTED_HELPER_PID.load(Ordering::SeqCst)
 }
 
 /// 全局后端单例

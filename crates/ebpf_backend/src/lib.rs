@@ -68,6 +68,10 @@ pub struct EbpfBackend {
     proc_switch: AtomicBool,
     /// 进程黑白名单策略是否已加载（决定何时允许开启进程检测）
     proc_detection_enabled: AtomicBool,
+    /// 自保（防 kill / 自保目录）当前是否开启，供 helper 注册时决定是否同步 protected_pids
+    self_protect_enabled: AtomicBool,
+    /// 当前已写入 protected_pids 的 vpn-helper PID（0=无），用于 helper 重启时清理旧 PID
+    protected_helper_pid: AtomicU32,
     /// 防护模式 (对应 *_PROTECT 配置): false=监控, true=保护
     file_protect: bool,
     /// 防篡改目录操作开关（feature_switches[2]）：false=目录创建/删除不受防篡改约束
@@ -686,6 +690,8 @@ impl EbpfBackend {
             file_switch,
             proc_switch: AtomicBool::new(proc_switch),
             proc_detection_enabled: AtomicBool::new(false),
+            self_protect_enabled: AtomicBool::new(false),
+            protected_helper_pid: AtomicU32::new(0),
             file_protect,
             tamper_dir_guard,
             proc_protect,
@@ -6349,6 +6355,8 @@ impl SecurityBackend for EbpfBackend {
             warn!("[EbpfBackend] BPF LSM 未启用，自保（防 kill / 自保目录）不会生效，跳过下发");
             return Ok(());
         }
+        self.self_protect_enabled.store(enabled, Ordering::SeqCst);
+
         let agent_pid = std::process::id();
         {
             let mut loader = self.loader.lock().unwrap();
@@ -6370,6 +6378,31 @@ impl SecurityBackend for EbpfBackend {
                 }
             }
         }
+
+        // 防 kill 同步覆盖产品子进程 vpn-helper。helper 可能早于后端初始化就拉起，
+        // PID 从 common 全局读取；同时把当前 PID 记入 protected_helper_pid，
+        // 供后续 helper 重启（PID 变化）时清理旧条目。
+        let helper_pid = common::backend::helper_pid();
+        if enabled {
+            if helper_pid != 0 {
+                self.add_protected_pid(helper_pid)?;
+                info!(
+                    "[EbpfBackend] 🛡️ 自保防 kill 同步: vpn-helper PID {} 已加入保护列表",
+                    helper_pid
+                );
+            }
+            self.protected_helper_pid.store(helper_pid, Ordering::SeqCst);
+        } else {
+            let old = self.protected_helper_pid.swap(0, Ordering::SeqCst);
+            if old != 0 {
+                self.remove_protected_pid(old)?;
+                info!(
+                    "[EbpfBackend] 自保防 kill 同步: vpn-helper PID {} 已移出保护列表",
+                    old
+                );
+            }
+        }
+
         self.write_self_protect_dirs(enabled)
     }
 
@@ -6378,6 +6411,37 @@ impl SecurityBackend for EbpfBackend {
         if let Some(bpf) = loader.file_bpf_mut() {
             ModularLoader::add_trusted_pid(bpf, pid)
                 .map_err(|e| format!("agent_pids add failed: {}", e))?;
+        }
+        // 自保开启时，vpn-helper 也要进入 protected_pids 防外部 kill。
+        // helper 重启时 PID 变化，先清理上一个 PID，避免保护已失效的陈旧条目。
+        if self.self_protect_enabled.load(Ordering::SeqCst) {
+            let old = self.protected_helper_pid.swap(pid, Ordering::SeqCst);
+            if let Some(bpf) = loader.proc_bpf_mut() {
+                if old != 0 && old != pid {
+                    ModularLoader::remove_protected_pid(bpf, old)
+                        .map_err(|e| format!("protected_pids remove old helper failed: {}", e))?;
+                }
+                ModularLoader::add_protected_pid(bpf, pid)
+                    .map_err(|e| format!("protected_pids add helper failed: {}", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_protected_pid(&self, pid: u32) -> Result<(), String> {
+        let mut loader = self.loader.lock().unwrap();
+        if let Some(bpf) = loader.proc_bpf_mut() {
+            ModularLoader::add_protected_pid(bpf, pid)
+                .map_err(|e| format!("protected_pids add failed: {}", e))?;
+        }
+        Ok(())
+    }
+
+    fn remove_protected_pid(&self, pid: u32) -> Result<(), String> {
+        let mut loader = self.loader.lock().unwrap();
+        if let Some(bpf) = loader.proc_bpf_mut() {
+            ModularLoader::remove_protected_pid(bpf, pid)
+                .map_err(|e| format!("protected_pids remove failed: {}", e))?;
         }
         Ok(())
     }

@@ -129,6 +129,17 @@ pub fn is_running() -> bool {
     VPN_RUNNING.load(Ordering::SeqCst)
 }
 
+/// 清除当前 vpn-helper 的防 kill 保护：全局 PID 归零，并从 protected_pids 移除。
+/// helper 退出/停止时调用，避免陈旧 PID 长期占用保护表。
+fn unregister_helper_protection(pid: u32) {
+    if common::backend::helper_pid() == pid {
+        common::backend::set_helper_pid(0);
+    }
+    if let Err(e) = common::backend::with_backend(|b| b.remove_protected_pid(pid)) {
+        log_warn!("[vpn] 移除 vpn-helper(pid={}) 防 kill 保护失败: {}", pid, e);
+    }
+}
+
 fn spawn_helper(helper: &str, conf_path: &str, client_conf: &str) -> Result<Child, String> {
     if !Path::new(helper).exists() {
         return Err(format!("拨号子进程不存在: {}（需部署 vpn-helper）", helper));
@@ -150,6 +161,9 @@ fn spawn_helper(helper: &str, conf_path: &str, client_conf: &str) -> Result<Chil
     // 刚拉起的 vpn-helper 会读写 /opt/osec/log 和证书，加入自保白名单 slot 1，
     // 避免被当成外部进程触发自保目录告警/拦截。
     let pid = child.id();
+    // PID 先写入 common 全局：helper 可能在后端初始化之前就拉起，
+    // 后端初始化后应用自保开关时会从全局读取该 PID 加入 protected_pids。
+    common::backend::set_helper_pid(pid);
     if let Err(e) = common::backend::with_backend(|b| b.add_trusted_pid(pid)) {
         log_warn!("[vpn] 注册 vpn-helper(pid={}) 自保白名单失败: {}", pid, e);
     }
@@ -197,6 +211,8 @@ fn supervise_loop(helper: String, conf_path: String, client_conf: String) {
                                 let _ = c.wait();
                             }
                             log_error!("[vpn] 拨号子进程退出（隧道中断）: status={}", status);
+                            // 退出即解除防 kill 保护；若马上重启，新一轮的 add_trusted_pid 会登记新 PID。
+                            unregister_helper_protection(pid);
                             // 退出码 4 = 协同签名登录失败，5 = VPN 建立失败：
                             // 账号/SN 无效或过期时请求 agent 重新调 /v1/getSn，
                             // 下一轮重启会读新配置。
@@ -349,9 +365,13 @@ pub fn start_background(helper: String, conf_path: String, client_conf: String) 
 /// 停止保活并杀掉拨号子进程。
 pub fn stop() {
     VPN_STOP.store(true, Ordering::SeqCst);
+    let helper_pid = common::backend::helper_pid();
     if let Some(mut child) = VPN_CHILD.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    if helper_pid != 0 {
+        unregister_helper_protection(helper_pid);
     }
     VPN_RUNNING.store(false, Ordering::SeqCst);
     log_info!("[vpn] 已停止");

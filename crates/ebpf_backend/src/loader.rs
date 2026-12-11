@@ -542,8 +542,17 @@ impl ModularLoader {
             }
         };
         let mut hash: HashMap<_, u32, u8> = HashMap::try_from(map)?;
-        hash.remove(&pid)?;
-        info!("[EbpfBackend] ✅ protected_pids[{}] 已移除", pid);
+        // 幂等：PID 不在表里时直接视为成功，避免自保关闭/helper 重启时刷 ENOENT 告警。
+        match hash.get(&pid, 0) {
+            Ok(_) => {
+                hash.remove(&pid)?;
+                info!("[EbpfBackend] ✅ protected_pids[{}] 已移除", pid);
+            }
+            Err(aya::maps::MapError::KeyNotFound) => {
+                info!("[EbpfBackend] protected_pids[{}] 本就不存在，跳过移除", pid);
+            }
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 
