@@ -598,6 +598,20 @@ if [ -d "\$VPN_SRC" ]; then
     if [ -n "\$VPN_TAG" ]; then
         if ls "\$VPN_SRC/lib_\$VPN_TAG"/libVpn.so >/dev/null 2>&1; then
             cp -f "\$VPN_SRC/lib_\$VPN_TAG"/lib*.so "\$VPN_DST/lib/"
+            # musl 动态加载器（vpn-helper 的 ELF interpreter 指向包内该路径）——
+            # 跨发行版自带 musl 运行时，不依赖目标机预装；文件名 ld-musl-*.so.1
+            # 不匹配上面的 lib*.so，需单独拷贝。同时建对应 libc.so 软链：
+            # 厂商 SDK 的 .so 都 NEEDED libc.so，由该 loader 自身满足。
+            if ls "\$VPN_SRC/lib_\$VPN_TAG"/ld-musl-*.so.1 >/dev/null 2>&1; then
+                cp -f "\$VPN_SRC/lib_\$VPN_TAG"/ld-musl-*.so.1 "\$VPN_DST/lib/"
+                chmod 755 "\$VPN_DST/lib"/ld-musl-*.so.1
+                for _ldr in "\$VPN_DST/lib"/ld-musl-*.so.1; do
+                    ln -sf "\$(basename "\$_ldr")" "\$VPN_DST/lib/libc.so"
+                done
+                echo "  musl loader (ld-musl-*.so.1) -> \$VPN_DST/lib/ (自带 musl 运行时)"
+            else
+                echo "  ⚠ lib_\$VPN_TAG 内无 ld-musl-*.so.1，vpn-helper 需目标机自带 musl 才能运行"
+            fi
             chmod 755 "\$VPN_DST/lib"/lib*.so
             chown root:root "\$VPN_DST/lib"/lib*.so
             echo "  lib_\$VPN_TAG/*.so -> \$VPN_DST/lib/"
